@@ -1,5 +1,66 @@
 # Changelog
 
+## 0.5.17 — 2026-11-02
+
+**Ruling: patch-class** (pin `pep = "0.5"` unchanged; consumers adopt by
+bump). Zero public-contract change: `CachedToken` is a private struct;
+`get_token`/`invalidate` semantics are unchanged; the only new public item
+is `ServiceAccountTokenProvider::stop_proactive_refresh` (additive;
+`spawn_proactive_refresh`'s signature and return type are UNCHANGED).
+Consumers (abk/trustee) need NO change — the design ruling (owner,
+2026-11-02) explicitly REJECTS consumer-side 401-retry patches (the abk
+tool-call retry): the correct design is provider-side — the token never
+dies, so the 401 never reaches the tool calls.
+
+- **Refresh-token renewal flow — the session churn is dead** (owner work
+  order 2026-11-02, relayed by Farzan payam 28491636; incident fb82b866 on
+  nox): the RFC 8693 exchange minted a NEW OAuth2 session on every renewal
+  (~13.5–14 min per provider/seat/service — dozens of sessions per account
+  per day, fleet-wide), and the exchange response's `refresh_token` was
+  DISCARDED — the IdP's designed renewal path (RFC 6749 §6) was never
+  used. The churn is the likely trigger of the mid-TTL revocations
+  observed on nox (two dead-token windows in one hour, 2–4+ min each:
+  calls bearing a dead token while the cache believed it valid).
+  Now: `CachedToken` carries the refresh token; renewals (the proactive
+  refresher AND the lazy slow path) run `grant_type=refresh_token` through
+  the existing `OidcClient::refresh_access_token` machinery — the SAME
+  session renewed. A fresh RFC 8693 exchange runs ONLY as the fallback
+  when the refresh token itself is rejected (400/401 — session
+  revoked/expired). Transport/5xx refresh failures keep the old cache and
+  fail LOUD (never burn a session on a transient IdP outage). Rotation
+  honored: a rotated refresh token replaces the stored one (RFC 6749
+  §10.4). An IdP that never issues a refresh token keeps the exact
+  pre-0.5.17 exchange-per-renewal behavior. Reactive 401 recovery is
+  deliberately UNCHANGED: `invalidate()` clears the cache (and its refresh
+  token) → fresh exchange — a 401 means the session is suspect, and its
+  refresh token is equally suspect.
+- **Handle-based refresher lifecycle — the immortal-task accumulation is
+  dead** (owner work order leg 2; the 6121fc76 leak that killed the
+  original proactive-refresh proposal 036c893b): consumer MCP loaders
+  rebuild every 600s and call `spawn_proactive_refresh` on every rebuild;
+  each spawn was an immortal loop holding a provider clone — 6 immortal
+  tasks per hour per user per server. Now the provider holds a refresher
+  slot (`tokio::task::AbortHandle`): every spawn ABORTS the previous task
+  before registering the new one — ONE live refresher task per provider,
+  ever, regardless of rebuild cadence (clones share the slot). The
+  returned `JoinHandle` stays the caller's (unchanged contract); the slot
+  holds only the abort authority. New: `stop_proactive_refresh()` for
+  explicit teardown. The token is renewed BEFORE expiry (T-90s horizon +
+  per-instance fleet jitter, 0.5.15) — it never dies mid-request.
+- **Per-mint journal gains the grant class**: `grant = token-exchange |
+  refresh_token` on every mint journal line, so session-churn audits can
+  tell a NEW OAuth2 session from a RENEWAL across surfaces (fp/jti
+  correlation unchanged, never the token itself).
+- Tests: 5 new wire tests (`tests/token_renewal.rs`; grant-aware mock IdP
+  with rotating refresh tokens, a revocation set, and a protected app
+  path): renewal-prefers-refresh + fallback-only-on-refresh-failure; four
+  renewal cycles keep the exchange count at ONE (the session-count churn
+  evidence); loader rebuilds collapse to exactly ONE live refresher (the
+  leak test); mid-TTL revocation recovers INSIDE the window (401 →
+  invalidate → re-mint → success, no 2–4 min dead zone); a no-refresh-
+  token IdP keeps exchange-per-renewal (no-regression control). Full
+  suite: 220 passed / 0 failed.
+
 ## 0.5.16 — 2026-10-31
 
 **Ruling: patch-class** (pin `pep = "0.5"` unchanged; consumers adopt by

@@ -55,6 +55,17 @@ pub trait TokenProvider: Send + Sync {
 struct CachedToken {
     token: String,
     expires_at: SystemTime,
+    /// The OAuth2 refresh token returned alongside the access token
+    /// (0.5.17, owner work order 2026-11-02 leg 1). The RFC 8693 exchange
+    /// minted a NEW OAuth2 session on every renewal — dozens of sessions
+    /// per account per day, fleet-wide — which is the likely trigger of the
+    /// mid-TTL revocations observed on nox (issue fb82b866: two dead-token
+    /// windows in one hour, 2–4+ min each). When present, renewals use the
+    /// `refresh_token` grant (RFC 6749 §6) — the SAME session renewed — and
+    /// a fresh exchange runs only as the fallback when the refresh token
+    /// itself is rejected (400/401: revoked/expired). `None` (IdP did not
+    /// issue one) keeps the pre-0.5.17 exchange-per-renewal behavior.
+    refresh_token: Option<String>,
 }
 
 impl CachedToken {
@@ -98,6 +109,7 @@ impl CachedToken {
         Self {
             token: token_response.access_token.clone(),
             expires_at,
+            refresh_token: token_response.refresh_token.clone(),
         }
     }
 
@@ -193,6 +205,18 @@ pub struct ServiceAccountTokenProvider {
     /// 401 storm collapses into exactly ONE IdP exchange and a reactive
     /// re-mint can no longer double-mint against the proactive refresher.
     mint_gate: Arc<Mutex<()>>,
+    /// Refresher lifecycle slot (0.5.17, owner work order 2026-11-02 leg 2):
+    /// the [`tokio::task::AbortHandle`] of the ONE live proactive refresher
+    /// for this provider. [`Self::spawn_proactive_refresh`] aborts the
+    /// previous task before spawning a new one, so consumer loader rebuilds
+    /// that call it on every rebuild (the MCP loaders rebuild every 600s)
+    /// collapse to a single live task instead of accumulating immortal
+    /// refresher tasks (the 6121fc76 immortal-task leak that killed the
+    /// original proactive refresh proposal, order 036c893b). Clones share
+    /// the slot: one live refresher per provider identity, ever.
+    /// (`AbortHandle`, not the `JoinHandle`: the handle returned to the
+    /// caller stays the caller's; the slot holds only the abort authority.)
+    refresher: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
     /// Per-instance jitter offset in `[0, REFRESH_JITTER_SECS]` added to
     /// the refresh horizon (fleet herd desync; see
     /// [`Self::REFRESH_JITTER_SECS`]).
@@ -241,6 +265,7 @@ impl ServiceAccountTokenProvider {
             config,
             cache: Arc::new(RwLock::new(None)),
             mint_gate: Arc::new(Mutex::new(())),
+            refresher: Arc::new(Mutex::new(None)),
             refresh_jitter_secs: Self::draw_jitter(),
         }
     }
@@ -253,6 +278,7 @@ impl ServiceAccountTokenProvider {
             config,
             cache: Arc::new(RwLock::new(None)),
             mint_gate: Arc::new(Mutex::new(())),
+            refresher: Arc::new(Mutex::new(None)),
             refresh_jitter_secs: Self::draw_jitter(),
         }
     }
@@ -277,7 +303,56 @@ impl ServiceAccountTokenProvider {
         Self::PROACTIVE_REFRESH_SECS + self.refresh_jitter_secs
     }
 
+    /// Per-mint journal (0.5.13 normative; failures included on the
+    /// reactive path): fingerprint (NEVER the token itself) + jti + real
+    /// remaining life, so 401 windows can be correlated across surfaces by
+    /// token identity. `grant` names the mint path (`token-exchange` vs
+    /// `refresh_token`) so session-churn audits can tell a NEW OAuth2
+    /// session from a RENEWAL of the existing one. A token born at/below
+    /// the serve threshold is the clock-skew signature (IdP/resource-server
+    /// clock ahead of this host).
+    fn journal_mint(&self, access_token: &str, expires_in: Option<u64>, grant: &str) {
+        let cached = CachedToken::from_response(&TokenResponse {
+            access_token: access_token.to_string(),
+            token_type: "Bearer".to_string(),
+            expires_in,
+            refresh_token: None,
+            id_token: None,
+            scope: None,
+        });
+        let secs = cached.seconds_remaining();
+        let fp = token_fingerprint(access_token);
+        let jti = jwt_jti(access_token).unwrap_or_else(|| "opaque".to_string());
+        if secs <= Self::PROACTIVE_REFRESH_SECS {
+            tracing::warn!(
+                audience = %self.config.audience,
+                jti = %jti,
+                fp = %fp,
+                grant = grant,
+                seconds_remaining = secs,
+                "pep: FRESH token born at/below the serve threshold — clock skew (IdP vs this \
+                 host) or a short-lived grant; expect upstream 401s until clocks converge"
+            );
+        }
+        tracing::info!(
+            audience = %self.config.audience,
+            jti = %jti,
+            fp = %fp,
+            grant = grant,
+            expires_in = ?expires_in,
+            seconds_remaining = secs,
+            "pep: token minted (per-mint journal fingerprint)"
+        );
+    }
+
     /// Force a token exchange regardless of cache state.
+    ///
+    /// This is the ONLY place a new OAuth2 session is created on the
+    /// renewal paths (0.5.17): a fresh RFC 8693 exchange runs on first
+    /// mint, after `invalidate()`, or as the fallback when the refresh
+    /// token itself is rejected. Its response's `refresh_token` (the IdP
+    /// "returns a refresh_token when allowed" path — Kanidm docs) is
+    /// captured into the cache so subsequent renewals never re-exchange.
     async fn exchange(&self) -> Result<CachedToken> {
         tracing::debug!(
             "Exchanging service account token for audience '{}'",
@@ -297,46 +372,28 @@ impl ServiceAccountTokenProvider {
             .await?;
 
         let cached = CachedToken::from_response(&response);
-        // 0.5.13 mint journal: fingerprint (NEVER the token itself) + jti +
-        // real remaining life, so 401 windows can be correlated across
-        // surfaces by token identity. A fresh token born at/below the serve
-        // threshold is the clock-skew signature (IdP/resource-server clock
-        // ahead of this host) — the exact class behind recurring
-        // "self-recovering" 401 windows on PDT surfaces.
-        let secs = cached.seconds_remaining();
-        let fp = token_fingerprint(&response.access_token);
-        let jti = jwt_jti(&response.access_token).unwrap_or_else(|| "opaque".to_string());
-        if secs <= Self::PROACTIVE_REFRESH_SECS {
-            tracing::warn!(
-                audience = %self.config.audience,
-                jti = %jti,
-                fp = %fp,
-                seconds_remaining = secs,
-                "pep: FRESH token born at/below the serve threshold — clock skew (IdP vs this \
-                 host) or a short-lived grant; expect upstream 401s until clocks converge"
-            );
-        }
-        tracing::info!(
-            audience = %self.config.audience,
-            jti = %jti,
-            fp = %fp,
-            expires_in = ?response.expires_in,
-            seconds_remaining = secs,
-            "pep: token minted (per-mint journal fingerprint)"
-        );
+        self.journal_mint(&response.access_token, response.expires_in, "token-exchange");
 
         Ok(cached)
     }
 
-    /// Exchange a fresh token and install it in the cache.
+    /// Renew the cached token and install it.
     ///
     /// Single-flight (S3 client contract 2a4e7402, CPO-approved; storm
     /// acceptance case: an N-way concurrent 401 storm must produce exactly
-    /// ONE IdP exchange): every exchange takes the mint gate, and the cache
+    /// ONE IdP exchange): every renewal takes the mint gate, and the cache
     /// is re-checked after acquiring it — a caller that queued behind an
     /// in-flight mint serves the freshly installed token instead of minting
     /// again. This also collapses a reactive re-mint racing the proactive
-    /// refresher into a single exchange.
+    /// refresher into a single renewal.
+    ///
+    /// 0.5.17 renewal order (owner work order 2026-11-02, leg 1): when the
+    /// cache carries a refresh token, the renewal is the `refresh_token`
+    /// grant — the SAME OAuth2 session renewed, no session churn. The fresh
+    /// RFC 8693 exchange runs as the fallback ONLY when the refresh token
+    /// itself is rejected (400/401 — revoked or expired, i.e. the session
+    /// is gone anyway). Transport/5xx refresh failures keep the old cache
+    /// and fail LOUD (never burn a session on a transient IdP outage).
     async fn refresh_cache(&self) -> Result<()> {
         let _mint = self.mint_gate.lock().await;
         {
@@ -351,6 +408,74 @@ impl ServiceAccountTokenProvider {
                 }
             }
         }
+
+        // Renewal path: prefer the refresh grant when the IdP issued one.
+        let stored_refresh = self
+            .cache
+            .read()
+            .await
+            .as_ref()
+            .and_then(|c| c.refresh_token.clone());
+        if let Some(rt) = stored_refresh {
+            match self
+                .oidc_client
+                .refresh_access_token(
+                    &self.config.issuer_url,
+                    &self.config.client_id,
+                    self.config.client_secret.as_deref(),
+                    &rt,
+                    self.config.scope.as_deref(),
+                )
+                .await
+            {
+                Ok(response) => {
+                    let cached = CachedToken::from_response(&response);
+                    // RFC 6749 §10.4 / client.rs contract: the provider MAY
+                    // rotate the refresh token — keep the rotated one, or
+                    // retain the presented token when none is returned.
+                    let mut cached = cached;
+                    if cached.refresh_token.is_none() {
+                        cached.refresh_token = Some(rt);
+                    }
+                    self.journal_mint(&response.access_token, response.expires_in, "refresh_token");
+                    tracing::debug!(
+                        audience = %self.config.audience,
+                        "pep: token renewed via refresh_token grant (same session, no churn)"
+                    );
+                    *self.cache.write().await = Some(cached);
+                    return Ok(());
+                }
+                Err(PepError::TokenRefreshFailed { status, detail })
+                    if status == 400 || status == 401 =>
+                {
+                    // The refresh token itself is revoked/expired — the
+                    // OAuth2 session is gone. Fresh exchange (new session)
+                    // is the designed fallback; the churn this costs is one
+                    // session per actual revocation, not per renewal.
+                    tracing::warn!(
+                        audience = %self.config.audience,
+                        status = status,
+                        detail = %detail,
+                        "pep: refresh_token rejected (revoked/expired session) — falling back \
+                         to a fresh RFC 8693 exchange"
+                    );
+                    // fall through to the fresh exchange below
+                }
+                Err(e) => {
+                    // S3 review note 1: per-mint journaling is normative,
+                    // failures included. Transport/5xx refresh failures are
+                    // NOT a credential problem — keep the old cache (it may
+                    // still be alive) and surface the error loud.
+                    tracing::warn!(
+                        audience = %self.config.audience,
+                        error = %e,
+                        "pep: refresh_token grant failed (non-credential error); cache retained"
+                    );
+                    return Err(e);
+                }
+            }
+        }
+
         match self.exchange().await {
             Ok(cached) => {
                 *self.cache.write().await = Some(cached);
@@ -371,26 +496,40 @@ impl ServiceAccountTokenProvider {
     }
 
     /// Spawn a background task that keeps the cache fresh proactively: it
-    /// exchanges at THIS instance's refresh horizon
+    /// renews at THIS instance's refresh horizon
     /// (`PROACTIVE_REFRESH_SECS + per-instance jitter`, herd desync across
     /// the fleet — fb82b866 spec c35042bb L1) WITHOUT waiting for a
     /// caller, so long-idle processes (payam sends during quiet periods —
     /// nghr 374803e5) never start an operation on a dying token.
     ///
-    /// Failure posture: an exchange failure is logged (warn) and retried
+    /// Renewal posture (0.5.17): the refresher renews via the
+    /// `refresh_token` grant when the IdP issued one (the SAME OAuth2
+    /// session renewed — no session churn, owner work order 2026-11-02
+    /// leg 1); a fresh RFC 8693 exchange runs only when no refresh token
+    /// exists or the refresh token itself is rejected.
+    ///
+    /// Failure posture: a renewal failure is logged (warn) and retried
     /// after a 5s backoff — the cache keeps its previous token, and
     /// `get_token()` still fails LOUD if the cache empties and the IdP stays
     /// down (fail-closed; never a lying empty/success).
     ///
-    /// The task lives until the returned handle is aborted; it holds a clone
-    /// of the provider (cheap: `Arc` internals), so dropping the original is
-    /// safe either way. Idempotent per cache state — safe to call once at
-    /// startup.
+    /// Lifecycle (0.5.17, HANDLE-BASED — owner work order leg 2): calling
+    /// this again on the same provider (or a clone of it — clones share the
+    /// slot) ABORTS the previous refresher before spawning the new one, so
+    /// consumer loader rebuilds that call it on every rebuild (the MCP
+    /// loaders rebuild every 600s) keep exactly ONE live refresher task per
+    /// provider, ever — the 6121fc76 immortal-task accumulation (6/hour/
+    /// user/server) is dead. The returned handle is informational: dropping
+    /// it no longer orphans the task (the provider slot owns the abort
+    /// authority). Use [`Self::stop_proactive_refresh`] for explicit
+    /// teardown. The task holds a clone of the provider (cheap: `Arc`
+    /// internals), so dropping the original is safe either way. Idempotent
+    /// per cache state — safe to call on every rebuild.
     pub fn spawn_proactive_refresh(&self) -> tokio::task::JoinHandle<()> {
         let this = self.clone();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             loop {
-                // Sleep until the T-90s horizon (or exchange now if the
+                // Sleep until the T-90s horizon (or renew now if the
                 // cache is empty / already at horizon).
                 let wait = {
                     let cache = this.cache.read().await;
@@ -413,7 +552,56 @@ impl ServiceAccountTokenProvider {
                     tokio::time::sleep(Duration::from_secs(5)).await;
                 }
             }
-        })
+        });
+
+        // One live refresher per provider, ever: abort the previous task
+        // before registering the new handle. try_lock keeps this fn
+        // synchronous (the public contract is unchanged): no registration
+        // path holds the slot across an await, so contention is a benign
+        // two-clone race — the loser aborts its own just-spawned task and
+        // the winner's registration stands (still exactly one live task).
+        match self.refresher.try_lock() {
+            Ok(mut slot) => {
+                if let Some(old) = slot.take() {
+                    tracing::debug!(
+                        audience = %self.config.audience,
+                        "pep: loader rebuild — aborting the previous proactive refresher \
+                         (one live refresher per provider)"
+                    );
+                    old.abort();
+                }
+                *slot = Some(handle.abort_handle());
+            }
+            Err(_) => {
+                // Contended: another spawn/stop is mid-registration. Abort
+                // the loser so the invariant (exactly one live refresher)
+                // cannot be violated even under a clone race.
+                tracing::debug!(
+                    audience = %self.config.audience,
+                    "pep: concurrent spawn_proactive_refresh — aborting the losing task"
+                );
+                handle.abort();
+            }
+        }
+
+        handle
+    }
+
+    /// Explicit teardown: abort the live proactive refresher, if any.
+    ///
+    /// The counterpart to [`Self::spawn_proactive_refresh`]'s handle-based
+    /// lifecycle (0.5.17). Calling it when no refresher is live is a no-op.
+    /// Safe to race with `spawn_proactive_refresh`: whichever registration
+    /// wins the slot last owns the live task.
+    pub async fn stop_proactive_refresh(&self) {
+        let mut slot = self.refresher.lock().await;
+        if let Some(old) = slot.take() {
+            tracing::debug!(
+                audience = %self.config.audience,
+                "pep: proactive refresher stopped (explicit teardown)"
+            );
+            old.abort();
+        }
     }
 }
 
@@ -553,6 +741,7 @@ impl TokenProvider for InteractiveTokenProvider {
             let cached = CachedToken {
                 token: stored.access_token.clone(),
                 expires_at: UNIX_EPOCH + Duration::from_secs(now_epoch() + remaining),
+                refresh_token: None,
             };
             let token = cached.token.clone();
             {
@@ -1228,6 +1417,7 @@ mod tests {
         *provider.cache.write().await = Some(CachedToken {
             token: "stale".to_string(),
             expires_at: SystemTime::now() + Duration::from_secs(600),
+            refresh_token: None,
         });
         provider.invalidate().await;
         assert!(provider.cache.read().await.is_none());
@@ -1248,6 +1438,7 @@ mod tests {
         *provider.cache.write().await = Some(CachedToken {
             token: "stale".to_string(),
             expires_at: SystemTime::now() + Duration::from_secs(600),
+            refresh_token: None,
         });
         let wrapped = TokenProviderEnum::ServiceAccount(provider);
         // Trait-level call must dispatch through the enum override —
@@ -1318,6 +1509,7 @@ mod tests {
         *p15.cache.write().await = Some(CachedToken {
             token: "jittered".to_string(),
             expires_at: UNIX_EPOCH + Duration::from_secs(now_epoch() + 100),
+            refresh_token: None,
         });
         assert!(
             p15.get_token().await.is_err(),
@@ -1329,6 +1521,7 @@ mod tests {
         *p0.cache.write().await = Some(CachedToken {
             token: "cached".to_string(),
             expires_at: UNIX_EPOCH + Duration::from_secs(now_epoch() + 100),
+            refresh_token: None,
         });
         assert_eq!(
             p0.get_token().await.unwrap(),
