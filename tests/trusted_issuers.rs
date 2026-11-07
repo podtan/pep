@@ -113,6 +113,104 @@ async fn spawn_mock_idp_jwks(jwks: String) -> MockIdp {
     MockIdp { iss, hits }
 }
 
+/// Spawn a mock IdP whose discovery serves 200 + a healthy jwks_uri, but whose
+/// JWKS endpoint answers **404** — the live podai-idm shape (paydar datum
+/// 58a9c6e8: `/oauth2/openid/hostan/jwk` = 404 from petit, 03:30–03:34Z Nov 7).
+/// The 0.5.16-era fallback died SILENTLY on this path; e418cb08 makes the
+/// fetch-failure WARN + exit outcome visible. Wire contract under test:
+/// fail-closed with the ORIGINAL configured-issuer error, byte-identical.
+async fn spawn_mock_idp_jwks_404() -> MockIdp {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let iss = format!("http://{addr}");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let state = Arc::new((iss.clone(), Arc::clone(&hits)));
+
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = match listener.accept().await {
+                Ok(x) => x,
+                Err(_) => return,
+            };
+            let state = state.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = Vec::with_capacity(1024);
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let n = match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                    if buf.len() > 16_384 {
+                        return;
+                    }
+                }
+                let req = String::from_utf8_lossy(&buf);
+                let path = req.split_whitespace().nth(1).unwrap_or("/");
+                state.1.fetch_add(1, Ordering::Relaxed); // count the ATTEMPT
+                let resp = if path.starts_with("/jwks") {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else {
+                    let body = format!(r#"{{"issuer":"{}","jwks_uri":"{}/jwks"}}"#, state.0, state.0);
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    MockIdp { iss, hits }
+}
+
+/// Spawn a mock IdP whose DISCOVERY endpoint accepts the connection and closes
+/// it without ever writing a response — the transport-error class (network
+/// partition, half-open socket, crash mid-response). Discovery never resolves,
+/// so the fallback's fetch phase dies before any JWKS traffic.
+async fn spawn_mock_idp_discovery_dead() -> MockIdp {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let iss = format!("http://{addr}");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_for_task = Arc::clone(&hits);
+
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = match listener.accept().await {
+                Ok(x) => x,
+                Err(_) => return,
+            };
+            hits_for_task.fetch_add(1, Ordering::Relaxed);
+            // Read the request headers (drain), then close WITHOUT a response.
+            let mut buf = Vec::with_capacity(1024);
+            let mut chunk = [0u8; 1024];
+            use tokio::io::AsyncReadExt;
+            loop {
+                let n = match stream.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 16_384 {
+                    break;
+                }
+            }
+            drop(stream); // transport error: connection closed before any response
+        }
+    });
+
+    MockIdp { iss, hits }
+}
+
 fn sign_token(iss: &str, kid: &str, priv_pem: &str) -> String {
     sign_token_with_aud(iss, kid, priv_pem, "client")
 }
@@ -324,5 +422,95 @@ async fn fallback_failure_preserves_primary_error() {
     assert!(
         err.to_string().contains("InvalidIssuer"),
         "expected the PRIMARY configured-issuer error, got: {err}"
+    );
+}
+
+/// e418cb08 (the FETCH-FAILED corner, live podai shape): a fallback whose
+/// trusted issuer's JWKS endpoint answers **404** must (1) stay fail-closed
+/// with the byte-identical ORIGINAL configured-issuer error, and (2) actually
+/// REACH the trusted issuer (hits prove the arm ran — pre-0.5.20 this path was
+/// invisible in INFO logs: no WARN on the non-success status, no exit outcome,
+/// only the entry line). The WARN + `outcome = "fetch-failed"` exit log fire
+/// on exactly the path this test drives.
+#[tokio::test]
+async fn fallback_jwks_404_surfaces_primary_error() {
+    let idp_a = spawn_mock_idp("key-a", N_A_B64).await;
+    let idp_b = spawn_mock_idp_jwks_404().await;
+    let rs = ResourceServerClient::new()
+        .with_trusted_issuers(vec![idp_b.iss.clone()]);
+
+    // iss = B (allowlisted), signed by A's key: primary verifies the signature
+    // and rejects on iss → fallback fires → B's discovery resolves (200) but
+    // B's JWKS is 404 → fetch-failed → fail-closed.
+    let tok = sign_token(&idp_b.iss, "key-a", PRIV_KEY_A);
+
+    // Control: the SAME token with an EMPTY allowlist is the pure primary
+    // outcome — what fail-closed must preserve byte-for-byte.
+    let control = ResourceServerClient::new()
+        .validate_jwt(&tok, &idp_a.iss, "client")
+        .await
+        .expect_err("primary must reject a foreign-issuer token");
+
+    let err = rs
+        .validate_jwt(&tok, &idp_a.iss, "client")
+        .await
+        .expect_err("a 404 JWKS on the trusted issuer must not become a pass");
+
+    assert_eq!(
+        err.to_string(),
+        control.to_string(),
+        "fallback fetch failure must surface the ORIGINAL configured-issuer error"
+    );
+    assert!(
+        err.to_string().contains("InvalidIssuer"),
+        "expected the primary InvalidIssuer error, got: {err}"
+    );
+
+    // The fallback DID run AND reached the fetch phase: discovery hit + JWKS
+    // attempt = >=2 requests to B's mock.
+    let b_hits = idp_b.hits.load(Ordering::Relaxed);
+    assert!(
+        b_hits >= 2,
+        "fallback must have fetched B's discovery AND attempted the JWKS, got {b_hits} hits"
+    );
+}
+
+/// e418cb08 (transport-error class): a trusted issuer whose DISCOVERY endpoint
+/// accepts the connection and dies without a response must behave exactly like
+/// the 404 case — fail-closed, original error surfaced, fallback provably
+/// attempted (hit counter), WARN + `outcome = "fetch-failed"` exit on the path.
+#[tokio::test]
+async fn fallback_discovery_transport_error_surfaces_primary_error() {
+    let idp_a = spawn_mock_idp("key-a", N_A_B64).await;
+    let idp_b = spawn_mock_idp_discovery_dead().await;
+    let rs = ResourceServerClient::new()
+        .with_trusted_issuers(vec![idp_b.iss.clone()]);
+
+    let tok = sign_token(&idp_b.iss, "key-a", PRIV_KEY_A);
+
+    let control = ResourceServerClient::new()
+        .validate_jwt(&tok, &idp_a.iss, "client")
+        .await
+        .expect_err("primary must reject a foreign-issuer token");
+
+    let err = rs
+        .validate_jwt(&tok, &idp_a.iss, "client")
+        .await
+        .expect_err("a dead discovery endpoint on the trusted issuer must not become a pass");
+
+    assert_eq!(
+        err.to_string(),
+        control.to_string(),
+        "fallback transport failure must surface the ORIGINAL configured-issuer error"
+    );
+    assert!(
+        err.to_string().contains("InvalidIssuer"),
+        "expected the primary InvalidIssuer error, got: {err}"
+    );
+
+    let b_hits = idp_b.hits.load(Ordering::Relaxed);
+    assert!(
+        b_hits >= 1,
+        "fallback must have attempted B's discovery fetch, got {b_hits} hits"
     );
 }

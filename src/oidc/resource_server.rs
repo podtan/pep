@@ -172,6 +172,28 @@ fn issuer_matches(a: &str, b: &str) -> bool {
     a.trim_end_matches('/') == b.trim_end_matches('/')
 }
 
+/// Classify a fallback-phase failure into the e418cb08 exit outcome.
+///
+/// Matched strings are pep's OWN stable error wrappers (the kid-miss message
+/// this crate formats) and jsonwebtoken's Display spellings (`{:?}` of the
+/// error kind: "InvalidAudience", "InvalidIssuer", ...) — never upstream
+/// response bodies (the 0.5.19 redaction discipline carries over to logs).
+fn fallback_outcome(err: &PepError) -> &'static str {
+    match err {
+        PepError::OidcDiscovery(_) | PepError::JwksFetch(_) => "fetch-failed",
+        PepError::JwtValidation(msg) => {
+            if msg.contains("No key found for kid") {
+                "kid-miss"
+            } else if msg.contains("InvalidAudience") {
+                "audience-killed"
+            } else {
+                "rejected"
+            }
+        }
+        _ => "rejected",
+    }
+}
+
 /// Resource server client for JWT validation
 #[derive(Clone)]
 pub struct ResourceServerClient {
@@ -680,15 +702,52 @@ impl ResourceServerClient {
                     "pep: configured-issuer validation failed — attempting allowlisted \
                      per-token issuer fallback (895cbcea)"
                 );
-                match self
+                let fallback_result = self
                     .validate_jwt_single_issuer(token, &token_iss, client_id, options)
-                    .await
-                {
-                    Ok(claims) => Ok(claims),
+                    .await;
+                match fallback_result {
+                    Ok(claims) => {
+                        tracing::info!(
+                            configured = %issuer_url,
+                            token_iss = %token_iss,
+                            outcome = "fetched",
+                            "pep: issuer fallback exit: token validated against its own \
+                             allowlisted issuer"
+                        );
+                        Ok(claims)
+                    }
                     // Fail-closed: the fallback never widens an error into a
                     // pass, and the caller keeps seeing the configured-issuer
                     // failure that triggered it.
-                    Err(_) => Err(primary),
+                    Err(fb_err) => {
+                        let outcome = fallback_outcome(&fb_err);
+                        if outcome == "fetch-failed" {
+                            // Previously SILENT (issue e418cb08): a fallback
+                            // whose discovery/JWKS fetch 404s or transport-
+                            // errors died with the entry line as its only
+                            // trace, indistinguishable in the logs from a
+                            // no-op. The failure is local/client-side (status
+                            // line or transport error), so the message is
+                            // safe to log — no upstream bodies (0.5.19).
+                            tracing::warn!(
+                                configured = %issuer_url,
+                                token_iss = %token_iss,
+                                error = %fb_err,
+                                "pep: issuer fallback FETCH phase failed — discovery/JWKS \
+                                 unreachable or non-success; preserving the original \
+                                 configured-issuer error (fail-closed)"
+                            );
+                        }
+                        tracing::info!(
+                            configured = %issuer_url,
+                            token_iss = %token_iss,
+                            outcome = outcome,
+                            "pep: issuer fallback exit: {} — original configured-issuer \
+                             error preserved (fail-closed)",
+                            outcome
+                        );
+                        Err(primary)
+                    }
                 }
             }
         }

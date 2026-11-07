@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.5.20 — 2026-11-07
+
+**Ruling: patch-class** (pin `pep = "0.5"` unchanged). Observability-only
+release: no public-API change, no behavior change on any success or failure
+path — the fail-closed contract is untouched; only NEW log lines were added
+(the fetch phase of the issuer fallback was previously silent).
+
+- **Issuer-fallback fetch-phase WARN + exit outcome logs** (issue e418cb08,
+  the 895cbcea triage yield; live podai-idm shape: trusted issuer's JWKS
+  endpoint served 404 from petit, 03:30–03:34Z Nov 7). The 0.5.16 per-token
+  issuer fallback fired a single INFO entry line and then died silently on
+  any discovery/JWKS fetch failure — non-success status (a 404!) or
+  transport error — indistinguishable in the logs from a no-op. Now: a WARN
+  on the fallback-context discovery/JWKS fetch failure (status or
+  transport; local error strings only, never upstream bodies — the 0.5.19
+  redaction discipline carries over to logs), plus a structured INFO exit
+  outcome on EVERY fallback exit: `fetched` / `kid-miss` /
+  `audience-killed` / `fetch-failed` / `rejected`.
+- **Regression guard ships WITH the fix** (tests/trusted_issuers.rs, +2):
+  the fetch-failed corner is now wire-pinned — a trusted issuer's JWKS 404
+  (the podai shape) and a dead discovery endpoint (transport class) both
+  stay fail-closed with the BYTE-IDENTICAL original configured-issuer
+  error, with hit-counter proof the fallback reached its fetch phase.
+- Full suite: **226 passed / 0 failed** (`--all-features`, was 224-green at
+  0.5.19).
+
 ## 0.5.19 — 2026-11-07
 
 **Ruling: patch-class** (pin `pep = "0.5"` unchanged). Error-hardening
