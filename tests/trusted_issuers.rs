@@ -20,6 +20,7 @@
 //! RSA-2048 keypairs (never used anywhere else).
 #![cfg(feature = "oidc-resource-server")]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
@@ -33,6 +34,10 @@ const N_B_B64: &str = "hdbsBPNyjE3HwP_7eOFsK5reU2FoDsSZK0Q8_gREidGhzyFi3KZO48Hv1
 
 struct MockIdp {
     iss: String,
+    /// Every HTTP request attempt the mock served (discovery + JWKS fetches).
+    /// Any hit on a NON-configured issuer's mock is fallback traffic — the
+    /// primary path only ever talks to the configured issuer.
+    hits: Arc<AtomicUsize>,
 }
 
 fn jwks_doc(kid: &str, n_b64: &str) -> String {
@@ -41,12 +46,24 @@ fn jwks_doc(kid: &str, n_b64: &str) -> String {
     )
 }
 
+fn jwks_doc2(kid1: &str, n1: &str, kid2: &str, n2: &str) -> String {
+    format!(
+        r#"{{"keys":[{{"kty":"RSA","kid":"{kid1}","n":"{n1}","e":"AQAB","alg":"RS256"}},{{"kty":"RSA","kid":"{kid2}","n":"{n2}","e":"AQAB","alg":"RS256"}}]}}"#
+    )
+}
+
 /// Spawn a mock IdP serving discovery + a FIXED JWKS document (one key).
 async fn spawn_mock_idp(kid: &str, n_b64: &str) -> MockIdp {
+    spawn_mock_idp_jwks(jwks_doc(kid, n_b64)).await
+}
+
+/// Spawn a mock IdP serving discovery + a raw JWKS document (any key set).
+async fn spawn_mock_idp_jwks(jwks: String) -> MockIdp {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let iss = format!("http://{addr}");
-    let state = Arc::new((iss.clone(), jwks_doc(kid, n_b64)));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let state = Arc::new((iss.clone(), jwks, Arc::clone(&hits)));
 
     tokio::spawn(async move {
         loop {
@@ -74,6 +91,7 @@ async fn spawn_mock_idp(kid: &str, n_b64: &str) -> MockIdp {
                 }
                 let req = String::from_utf8_lossy(&buf);
                 let path = req.split_whitespace().nth(1).unwrap_or("/");
+                state.2.fetch_add(1, Ordering::Relaxed); // count the ATTEMPT
                 let body = if path.starts_with("/jwks") {
                     state.1.clone()
                 } else if path.starts_with("/.well-known/openid-configuration") {
@@ -92,16 +110,20 @@ async fn spawn_mock_idp(kid: &str, n_b64: &str) -> MockIdp {
         }
     });
 
-    MockIdp { iss }
+    MockIdp { iss, hits }
 }
 
 fn sign_token(iss: &str, kid: &str, priv_pem: &str) -> String {
+    sign_token_with_aud(iss, kid, priv_pem, "client")
+}
+
+fn sign_token_with_aud(iss: &str, kid: &str, priv_pem: &str, aud: &str) -> String {
     let mut header = Header::new(Algorithm::RS256);
     header.kid = Some(kid.to_string());
     let claims = serde_json::json!({
         "sub": "user-1",
         "iss": iss,
-        "aud": "client",
+        "aud": aud,
         "iat": unix_now(),
         "exp": unix_now() + 3600,
     });
@@ -206,6 +228,79 @@ async fn configured_issuer_tokens_unaffected_by_allowlist() {
         .await
         .expect("configured-issuer token must validate on the primary path");
     assert_eq!(claims.sub, "user-1");
+}
+
+/// 895cbcea semantics pin (saman ruling 0164dd51, Farzan-endorsed routing): the
+/// trusted-issuer fallback swaps ONLY the issuer — the audience policy passes
+/// through UNCHANGED. A token from an ALLOWLISTED issuer whose `aud` ≠ the
+/// configured audience must fail end-to-end: the primary fails on ISS
+/// mismatch, the fallback resolves the trusted issuer's discovery+JWKS, the
+/// signature PASSES there, and the unchanged audience check kills it
+/// (InvalidAudience) — fail-closed, with the caller seeing the ORIGINAL
+/// configured-issuer error (InvalidIssuer), never a pass, never the fallback's
+/// InvalidAudience.
+///
+/// Key topology: to reach the primary's iss check AND the fallback's aud check
+/// with ONE token, its kid must resolve at BOTH issuers — so both mock IdPs
+/// publish the overlapping two-key set (realistic for a cut-over window, where
+/// old and new IdPs publish overlapping signing keys). The token is signed by
+/// A's key under iss=B: primary (A) verifies it fine and rejects on iss;
+/// fallback (B) also verifies it fine and rejects on aud.
+#[tokio::test]
+async fn trusted_issuer_aud_mismatch_rejected_with_primary_error() {
+    let idp_a = spawn_mock_idp_jwks(jwks_doc2("key-a", N_A_B64, "key-b", N_B_B64)).await;
+    let idp_b = spawn_mock_idp_jwks(jwks_doc2("key-a", N_A_B64, "key-b", N_B_B64)).await;
+    // iss = B (allowlisted → fallback eligible), signed by A's key (kid
+    // resolvable at A so the primary REACHES its iss check), aud ≠ "client".
+    let tok = sign_token_with_aud(&idp_b.iss, "key-a", PRIV_KEY_A, "other-app");
+
+    // Control: the SAME token against an empty-allowlist client is the pure
+    // primary outcome (fallback structurally impossible). This error is what
+    // fail-closed must preserve byte-for-byte.
+    let primary_only = ResourceServerClient::new();
+    let control = primary_only
+        .validate_jwt(&tok, &idp_a.iss, "client")
+        .await
+        .expect_err("primary must reject a foreign-issuer token");
+
+    let rs = ResourceServerClient::new()
+        .with_trusted_issuers(vec![idp_b.iss.clone()]);
+    let err = rs
+        .validate_jwt(&tok, &idp_a.iss, "client")
+        .await
+        .expect_err("aud mismatch on the trusted fallback must not become a pass");
+
+    // (1) Surfaced error IS the primary/configured-issuer one — identical to
+    // the no-fallback control (identity of the error, not just its class).
+    assert_eq!(
+        err.to_string(),
+        control.to_string(),
+        "fallback failure must surface the ORIGINAL configured-issuer error"
+    );
+    assert!(
+        err.to_string().contains("InvalidIssuer"),
+        "expected the primary InvalidIssuer error, got: {err}"
+    );
+
+    // (2) The fallback DID run: it resolved the trusted issuer's discovery +
+    // JWKS (the signature passed there — the aud check is what killed it).
+    // The primary path never talks to B; any hit on B's mock is fallback
+    // traffic, so >=1 hit proves the arm fired on this exact request.
+    let b_hits = idp_b.hits.load(Ordering::Relaxed);
+    assert!(
+        b_hits >= 1,
+        "trusted-issuer fallback must fetch B's discovery+JWKS, got {b_hits} hits"
+    );
+
+    // (3) Positive control on IDENTICAL inputs: flipping ONLY aud to the
+    // configured value validates through the same arm — proving the rejection
+    // above came from the audience policy passing through, not a broken arm.
+    let good = sign_token_with_aud(&idp_b.iss, "key-a", PRIV_KEY_A, "client");
+    let claims = rs
+        .validate_jwt(&good, &idp_a.iss, "client")
+        .await
+        .expect("same issuer/key/token with matching aud must pass via fallback");
+    assert_eq!(claims.iss, idp_b.iss);
 }
 
 /// Fail-closed: when the fallback itself fails (allowlisted issuer's JWKS

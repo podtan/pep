@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.5.18 — 2026-11-07
+
+**Ruling: patch-class** (pin `pep = "0.5"` unchanged). **Test-only release**:
+zero production-code change, zero public-API change, zero behavior change —
+the consumer-facing artifact is contract-identical to 0.5.17. Ships to keep
+the release chain zero-drift (HEAD == tag == Cargo.toml == changelog ==
+crates.io) while landing a CPO-endorsed semantics-pinning wire test.
+
+- **6th trusted-issuers wire test — audience enforcement on the fallback is
+  now machine-pinned** (issue 895cbcea closing semantics; saman ruling
+  0164dd51, Farzan-endorsed routing fe7955f2 2026-11-07, executed by Bonyan):
+  the per-token issuer fallback (0.5.16) swaps ONLY the issuer — the audience
+  policy passes through UNCHANGED. New test
+  `trusted_issuer_aud_mismatch_rejected_with_primary_error` proves: a token
+  from an ALLOWLISTED issuer whose `aud` ≠ the configured audience fails
+  end-to-end (the fallback resolves the trusted issuer's discovery+JWKS, the
+  signature PASSES there, the unchanged audience check kills it), the caller
+  sees the ORIGINAL configured-issuer error (InvalidIssuer, byte-identical to
+  the no-allowlist control), and flipping ONLY `aud` to the configured value
+  validates through the same arm — aud is the sole pass/reject variable.
+  Test-infrastructure only: mock IdP gained a request-attempt counter and a
+  two-key JWKS helper (overlapping key set — the cut-over-window topology
+  required for the token's kid to resolve at BOTH issuers).
+- Full suite: **221 passed / 0 failed** (`--all-features`, was 220-green at
+  0.5.17).
+
 ## 0.5.17 — 2026-11-02
 
 **Ruling: patch-class** (pin `pep = "0.5"` unchanged; consumers adopt by
