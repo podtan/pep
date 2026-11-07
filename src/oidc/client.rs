@@ -10,6 +10,36 @@ use base64::Engine;
 use crate::error::{PepError, Result};
 use super::types::{OidcClientConfig, OidcDiscoveryDocument, DevConfig};
 
+/// Redact an upstream token-endpoint error body before embedding it in a
+/// [`PepError`] (issue b18adfd1 — kanidm 422 malformed-form class, CPO triage
+/// 2026-11-02, pep leg). Upstream error bodies are NEVER embedded verbatim:
+/// a real specimen echoed the caller's own credential-bearing form data back
+/// in the body, and exchange errors land verbatim in service logs — the
+/// echo-amplifier class. Diagnostic value is preserved: the HTTP status is
+/// reported by the caller, and when the body parses as JSON the OAuth2
+/// `error` code (RFC 6749 §5.2 — a short fixed-vocabulary token) is
+/// surfaced. Free-text fields (`error_description`, unknown keys) and
+/// non-JSON bodies are omitted entirely — they are exactly where a body
+/// echo would live.
+pub(crate) fn redact_error_body(status: u16, body: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(v) => match v.get("error").and_then(|e| e.as_str()) {
+            Some(error_code) => {
+                // The §5.2 vocabulary is short, but cap defensively at 64
+                // chars (char-boundary safe) so a hostile IdP cannot smuggle
+                // payload through the one field we do surface.
+                let code: String = error_code.chars().take(64).collect();
+                format!("status {status}: error={code}")
+            }
+            None => format!("status {status}: <JSON body omitted>"),
+        },
+        Err(_) => format!(
+            "status {status}: <{}-byte non-JSON body omitted>",
+            body.len()
+        ),
+    }
+}
+
 /// OIDC token response
 #[derive(Debug, Deserialize)]
 pub struct TokenResponse {
@@ -161,8 +191,12 @@ impl OidcClient {
             .map_err(|e| PepError::BadRequest(format!("Token exchange failed: {}", e)))?;
 
         if !response.status().is_success() {
+            let status = response.status().as_u16();
             let error_text = response.text().await.unwrap_or_default();
-            return Err(PepError::BadRequest(format!("Token exchange failed: {}", error_text)));
+            return Err(PepError::BadRequest(format!(
+                "Token exchange failed: {}",
+                redact_error_body(status, &error_text)
+            )));
         }
 
         let token_response: TokenResponse = response
@@ -246,7 +280,10 @@ impl OidcClient {
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
             let body = resp.text().await.unwrap_or_default();
-            return Err(PepError::TokenRefreshFailed { status, detail: body });
+            return Err(PepError::TokenRefreshFailed {
+                status,
+                detail: redact_error_body(status, &body),
+            });
         }
 
         resp.json::<TokenResponse>()
@@ -299,8 +336,12 @@ impl OidcClient {
             .map_err(|e| PepError::BadRequest(format!("Token exchange request failed: {}", e)))?;
 
         if !resp.status().is_success() {
+            let status = resp.status().as_u16();
             let body = resp.text().await.unwrap_or_default();
-            return Err(PepError::BadRequest(format!("Token exchange failed: {}", body)));
+            return Err(PepError::BadRequest(format!(
+                "Token exchange failed: {}",
+                redact_error_body(status, &body)
+            )));
         }
 
         resp.json::<TokenResponse>()

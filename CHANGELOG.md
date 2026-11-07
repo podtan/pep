@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.5.19 — 2026-11-07
+
+**Ruling: patch-class** (pin `pep = "0.5"` unchanged). Error-hardening
+release: no public-API change (`PepError` variants and fields unchanged —
+only the *content policy* of embedded upstream error bodies changed), no
+behavior change on success paths, no consumer change required. The
+`TokenRefreshFailed.status` semantics are unchanged (400/401 still drives
+the fresh-exchange fallback).
+
+- **Exchange-error body redaction — the echo-amplifier is closed** (issue
+  b18adfd1, kanidm 422 malformed-form echo class; CPO triage 2026-11-02,
+  pep leg routed first per the maintainer map). A real upstream specimen
+  echoed the caller's own credential-bearing form data back in an error
+  body; pep's exchange errors embedded upstream bodies verbatim and land
+  in service logs. All three token-endpoint failure paths
+  (`exchange_code_for_tokens`, `refresh_access_token`,
+  `exchange_token`/RFC 8693) now surface only the HTTP status plus the
+  OAuth2 `error` code (RFC 6749 §5.2 fixed vocabulary, capped) when the
+  body is JSON — `error_description`, unknown JSON keys, and non-JSON
+  bodies are omitted entirely (exactly where a body echo would live).
+- **Regression guard ships WITH the fix** (echo-absence tests,
+  tests/exchange_error_redaction.rs): credential-shaped markers planted in
+  hostile 400/422 bodies (devonk specimen shape included) must be ABSENT
+  from the surfaced error on all three paths; `status` remains diagnosable;
+  `TokenRefreshFailed.status` control-flow semantics pinned.
+- Full suite: **224 passed / 0 failed** (`--all-features`, was 221-green at
+  0.5.18).
+
 ## 0.5.18 — 2026-11-07
 
 **Ruling: patch-class** (pin `pep = "0.5"` unchanged). **Test-only release**:
