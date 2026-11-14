@@ -257,9 +257,13 @@ async fn rejected_own_token_remints_validates_and_succeeds() {
         .expect("re-mint + fresh-token validation must heal the rejected own token");
 
     assert_eq!(
-        claims.extra.get("groups").and_then(|g| g.as_array()).map(|a| a.len()),
-        Some(1),
-        "groups must come from the RETRY userinfo call"
+        claims.extra.get("role").and_then(|r| r.as_str()),
+        Some("writer"),
+        "coarse role must come from the RETRY userinfo call"
+    );
+    assert!(
+        claims.extra.get("groups").is_none(),
+        "authz drain (bf70097a): groups must NOT come from userinfo — even on the retry leg"
     );
     assert_eq!(idp.exchange_count(), 2, "initial mint + re-mint");
     assert_eq!(idp.userinfo_count(), 2, "rejected leg + fresh-token validation leg");
@@ -400,11 +404,12 @@ async fn own_token_happy_path_single_mint_no_churn() {
         .await
         .expect("healthy IdP must enrich in one leg");
 
-    assert_eq!(
-        claims.extra.get("groups").and_then(|g| g.as_array()).map(|a| a.len()),
-        Some(1)
-    );
+    // KEPT leg: coarse role merges. THE DRAIN: the IdP-served groups do NOT.
     assert_eq!(claims.extra.get("role").and_then(|r| r.as_str()), Some("writer"));
+    assert!(
+        claims.extra.get("groups").is_none(),
+        "authz drain (bf70097a): userinfo groups must never reach claims"
+    );
     assert_eq!(idp.exchange_count(), 1, "healthy path: exactly one mint");
     assert_eq!(idp.userinfo_count(), 1, "healthy path: exactly one userinfo call");
 }

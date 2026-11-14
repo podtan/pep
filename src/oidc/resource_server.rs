@@ -758,12 +758,21 @@ impl ResourceServerClient {
         self.validate_jwt_with_options(token, issuer_url, client_id, &JwtValidationOptions::default()).await
     }
 
-    /// Adaptive claims enrichment: fill missing `groups` / `role` from the OIDC `/userinfo` endpoint.
+    /// Adaptive claims enrichment: fill missing `role` from the OIDC `/userinfo` endpoint.
+    ///
+    /// **Authz drain (0.5.21, owner-ratified workstream 69b4bb4c / task
+    /// bf70097a):** userinfo-derived **`groups` no longer merge** — the token
+    /// stops carrying authorization. The PDT evaluator resolves group
+    /// membership at read time from the PDT-native stores (single source);
+    /// the IdP's groups data can no longer influence any authz input. The
+    /// **coarse `role` claim stays** per the coarse/fine ruling (load-bearing
+    /// in the token-claim arms).
     ///
     /// **IdP-agnostic design:**
-    /// 1. If `claims.extra` already contains `groups` or `role`, use them directly (zero cost).
+    /// 1. If `claims.extra` already contains `groups`, use them directly (zero cost).
     /// 2. Otherwise, call the `/userinfo` endpoint with the access token as Bearer.
-    /// 3. Merge `groups` and `role` from userinfo into `claims.extra`.
+    /// 3. Merge `role` from userinfo into `claims.extra` (groups are NOT merged —
+    ///    the authz transport is retired).
     /// 4. Cache the userinfo response by `jti` (or `sub` fallback) until the token expires.
     ///
     /// This works with Kanidm (no groups in AT), Keycloak/Auth0 (groups in AT → fast path),
@@ -784,9 +793,10 @@ impl ResourceServerClient {
         issuer_url: &str,
         userinfo_url_override: Option<&str>,
     ) -> Result<()> {
-        // Fast path: claims already have groups — sufficient for authorization.
-        // `role` is an application-level concept not issued by standard OIDC providers,
-        // so requiring it here would cause unnecessary userinfo calls on every request.
+        // Fast path: claims already carry groups — the caller's authz context
+        // is self-declared, skip the userinfo leg entirely. (Post-drain the
+        // evaluator resolves membership server-side, so these claim groups
+        // are inert for PDT — the fast path remains pure fetch-avoidance.)
         let has_groups = claims.extra.contains_key("groups");
 
         if has_groups {
@@ -1141,14 +1151,19 @@ async fn userinfo_once(
 
 /// Merge select fields from the userinfo endpoint response into JWT claims `extra`.
 ///
-/// Only merges fields that are relevant for authorization decisions (`groups`, `role`)
-/// and are not already present in `claims.extra`. This avoids overwriting values that
-/// the IdP may have already put into the access token.
+/// Authz drain (0.5.21, owner-ratified workstream 69b4bb4c / task bf70097a):
+/// only the coarse **`role`** still merges (when absent from `claims.extra`) —
+/// the fine-grained **`groups`** leg is RETIRED: the PDT evaluator resolves
+/// membership at read time from the PDT-native stores, so the token/userinfo
+/// groups transport must stop carrying authorization. This kills the transport
+/// classes in one move: mint staleness, mint gaps (6c8efe55), enrichment
+/// failures → zero-attr lying empty (365be03f), SPN-vs-UUID form mismatch.
+/// Groups already present in the token are left untouched (inert passthrough).
 fn merge_userinfo_into_claims(
     claims: &mut JwtClaims,
     userinfo: &serde_json::Map<String, serde_json::Value>,
 ) {
-    let fields_to_merge = ["groups", "role"];
+    let fields_to_merge = ["role"]; // groups RETIRED from the merge (authz drain, bf70097a)
     for field in &fields_to_merge {
         if !claims.extra.contains_key(*field) {
             if let Some(value) = userinfo.get(*field) {

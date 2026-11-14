@@ -82,7 +82,7 @@ async fn spawn_mock_idp(initial: UserinfoMode) -> MockIdp {
                     match *state.0.read().unwrap() {
                         UserinfoMode::Ok200 => (
                             "200 OK",
-                            r#"{"sub":"user-1","groups":["admin"],"email":"user-1@tanbal"}"#.to_string(),
+                            r#"{"sub":"user-1","groups":["admin"],"role":"member","email":"user-1@tanbal"}"#.to_string(),
                         ),
                         UserinfoMode::Status400 => {
                             ("400 Bad Request", r#"{"error":"invalid_token"}"#.to_string())
@@ -270,9 +270,11 @@ async fn userinfo_connection_refused_is_auth_degraded_retryable() {
 }
 
 /// Control: healthy IdP → enrichment still works end-to-end (no behavior change
-/// on the happy path; caching untouched).
+/// on the happy path; caching untouched). POST-DRAIN (0.5.21, authz drain
+/// bf70097a): the IdP-served GROUPS must NOT reach the claims — only the
+/// coarse role merges; the groups transport is retired.
 #[tokio::test]
-async fn userinfo_success_still_merges_groups() {
+async fn userinfo_success_merges_role_but_groups_transport_is_dead() {
     let idp = spawn_mock_idp(UserinfoMode::Ok200).await;
     let rs = ResourceServerClient::new();
     let token = sign_token(&idp.iss);
@@ -281,9 +283,12 @@ async fn userinfo_success_still_merges_groups() {
     rs.enrich_claims_with_userinfo(&mut claims, &token, &idp.iss, None)
         .await
         .expect("healthy userinfo must enrich");
-    assert_eq!(
-        claims.extra.get("groups").and_then(|g| g.as_array()).map(|a| a.len()),
-        Some(1)
+    // The KEPT leg: coarse role merges from userinfo.
+    assert_eq!(claims.extra.get("role").and_then(|r| r.as_str()), Some("member"));
+    // THE DRAIN: userinfo SERVES groups ("admin") — they must NOT merge.
+    assert!(
+        claims.extra.get("groups").is_none(),
+        "authz drain: userinfo-derived groups must never reach claims (bf70097a)"
     );
     assert!(idp.userinfo_calls.load(Ordering::SeqCst) >= 1);
 }

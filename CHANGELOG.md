@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.5.21 — 2026-11-14
+
+**Ruling: patch-class** (pin `pep = "0.5"` unchanged). The authz drain —
+Phase 2 of the owner-ratified direction (workstream 69b4bb4c, task bf70097a):
+**the token stops carrying authorization.**
+
+- **`groups` no longer merge from userinfo** (`merge_userinfo_into_claims`
+  now merges `role` only). The PDT evaluator resolves group membership at
+  read time from the PDT-native stores (Phase 1b, task 147a17fc; the data
+  migration landed 2026-11-14, task 33b6d070 — parity 40/40 ALL_EXACT; the
+  fame charter extension landed 2026-11-02, task 3ad59ed3). The IdP's groups
+  data can no longer influence any authz input.
+- **The coarse `role` leg is KEPT** per the coarse/fine ruling (role is
+  load-bearing in the token-claim arms).
+- **Fast path unchanged**: a token that already carries groups skips the
+  userinfo leg entirely; token-carried groups pass through untouched (inert
+  data — the drained evaluator ignores them).
+- **Failure semantics byte-frozen** (0.5.8 contract): userinfo 4xx →
+  terminal `AuthDegraded { retryable: false }`; 5xx/429/transport/malformed →
+  retryable 503-class. The fetch still serves the role leg; only the groups
+  merge retired. The own-token composition (0.5.10) flows through the same
+  choke point — its groups leg retires identically.
+- Kills the transport classes in one move: mint staleness (grant invisible
+  until next mint), mint gaps (6c8efe55), enrichment failures → zero-attr
+  lying empty (365be03f), SPN-vs-UUID form mismatch.
+- DEPLOY-ORDER RULE satisfied: the PDT evaluator (server) deployed first and
+  the PDT-native groups are fully populated — old-client→new-server degrades
+  gracefully (enriched groups become inert); consumers pin `pep = "0.5"` and
+  adopt by bump.
+- **The decoupling proof ships with the change** (`tests/authz_drain.rs`):
+  an empty-groups-claim token yields group-free claims even when the IdP
+  serves groups, the claim assembly is byte-invariant to the IdP's groups
+  data, and the fast-path control is unchanged. Prior enrichment tests
+  updated to pin the retired contract.
+
 ## 0.5.20 — 2026-11-07
 
 **Ruling: patch-class** (pin `pep = "0.5"` unchanged). Observability-only
