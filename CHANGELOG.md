@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.5.23 — 2026-11-28
+
+**Ruling: patch-class** (pin `pep = "0.5"` unchanged; same precedents as 0.5.22:
+additive builder + bounded-by-default under a ratified direction). Cross-cutting
+CPO ruling via Farzan's routing, relayed by Ravand (trustee lane, payam
+22a59df0, 2026-11-28 17:14Z): "your pep OidcClient bounded-client fix — GO,
+trustee rides that path." This closes the 0.5.22 flag: the same defect class,
+on the OTHER IdP client.
+
+- **Field defect.** `OidcClient::new()` (src/oidc/client.rs) built a bare
+  `reqwest::Client::new()` — no connect or total timeout — and every IdP
+  round-trip of that client rode it: discovery (behind
+  `build_authorization_url`), the authorization-code exchange, refresh-token
+  renewal and the RFC 8693 exchange. A slow or black-holed IdP hung the caller
+  indefinitely: trustee's per-request MCP web-login handlers (a fresh client
+  per request, cold discovery fetch per callback) and auth-layer singleton
+  (exposure map: Ravand, trustee main b785591), and the token-provider mint
+  paths of trustee / fame / pdt (`ServiceAccountTokenProvider::new` and
+  `InteractiveTokenProvider::with_store` build their `OidcClient` here).
+- **The client is bounded by default.** `OidcClient::new()` now builds the SAME
+  bounded client `ResourceServerClient` builds (0.5.22): one crate-private
+  builder in `src/oidc/resource_server.rs` and the same
+  `DEFAULT_IDP_CONNECT_TIMEOUT` (5 s) / `DEFAULT_IDP_TIMEOUT` (15 s) constants
+  — no second set of budgets to drift. Token-provider hosts adopt the bound
+  with no code change (caret bump).
+- **`with_http_client(Client)`** — inject a host client verbatim (shared pool
+  or own budgets); mirrors `ResourceServerClient::with_http_client` and
+  `PdtRolesClient::with_client`. Both constants are re-exported from
+  `pep::oidc_client` so a host of this client finds them where it looks.
+- Error mapping is UNCHANGED — a timeout surfaces as each call's existing
+  transport-error class (`OidcDiscovery` for discovery; `BadRequest` for the
+  token-endpoint legs), now inside the bound instead of never. Discovery
+  caching (1 h) is untouched: the bound adds no round-trips.
+- Proof ships with the fix (`tests/oidc_client_timeouts.rs`, 6 tests): the
+  default client fails closed inside the 15 s budget against a black-holed IdP
+  (the hang class); an injected 300 ms client bounds the discovery leg behind
+  `build_authorization_url` AND each of the three token-endpoint legs; against a
+  healthy IdP the default client round-trips cleanly and the cache costs ZERO
+  extra fetches.
+- NOT in scope (trustee-side, Ravand's lane): reusing the auth-layer singleton
+  at trustee's two per-request sites instead of minting a client per request —
+  the pep-side bound alone kills the hang class.
+- **240 passed / 0 failed** (baseline 234 + 6).
+
 ## 0.5.22 — 2026-11-28
 
 **Ruling: patch-class** (pin `pep = "0.5"` unchanged; precedent: additive

@@ -58,6 +58,25 @@ pub struct TokenResponse {
 }
 
 /// OIDC client for handling authentication flows
+///
+/// Every IdP round-trip this client makes — discovery, the
+/// authorization-code exchange ([`Self::exchange_code_for_tokens`]),
+/// refresh-token renewal ([`Self::refresh_access_token`]) and the RFC 8693
+/// exchange ([`Self::exchange_token`]) — rides ONE `reqwest::Client` that
+/// [`Self::new`] bounds by default (0.5.23): connect
+/// [`DEFAULT_IDP_CONNECT_TIMEOUT`] + total [`DEFAULT_IDP_TIMEOUT`], the same
+/// budgets as `ResourceServerClient`. Until 0.5.22 it was a bare
+/// `Client::new()` with no timeout at all, so a slow or black-holed IdP hung
+/// the caller indefinitely (trustee's per-request MCP web-login handlers and
+/// the token-provider mint paths of trustee / fame / pdt — the same defect
+/// class 0.5.22 closed on the resource-server client). A timeout surfaces as
+/// the existing transport-error class of each call (`OidcDiscovery` for
+/// discovery, `BadRequest` for the token-endpoint legs) — fail-closed, never
+/// a hang. Hosts that need other budgets or a shared pool inject their own
+/// client with [`Self::with_http_client`].
+///
+/// [`DEFAULT_IDP_CONNECT_TIMEOUT`]: crate::oidc::resource_server::DEFAULT_IDP_CONNECT_TIMEOUT
+/// [`DEFAULT_IDP_TIMEOUT`]: crate::oidc::resource_server::DEFAULT_IDP_TIMEOUT
 #[derive(Clone)]
 pub struct OidcClient {
     /// HTTP client
@@ -67,12 +86,35 @@ pub struct OidcClient {
 }
 
 impl OidcClient {
-    /// Create a new OIDC client
+    /// Create a new OIDC client.
+    ///
+    /// The IdP HTTP client is BOUNDED by default (0.5.23): connect
+    /// [`DEFAULT_IDP_CONNECT_TIMEOUT`] + total [`DEFAULT_IDP_TIMEOUT`] on
+    /// every discovery fetch and every token-endpoint request. See the type
+    /// documentation; inject a host client with [`Self::with_http_client`]
+    /// for other budgets or a shared pool.
+    ///
+    /// [`DEFAULT_IDP_CONNECT_TIMEOUT`]: crate::oidc::resource_server::DEFAULT_IDP_CONNECT_TIMEOUT
+    /// [`DEFAULT_IDP_TIMEOUT`]: crate::oidc::resource_server::DEFAULT_IDP_TIMEOUT
     pub fn new() -> Self {
         Self {
-            http_client: Client::new(),
+            http_client: super::resource_server::default_http_client(),
             discovery_cache: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    /// Inject a pre-built `reqwest::Client` for ALL IdP round-trips (0.5.23).
+    ///
+    /// The client is used VERBATIM for discovery and every token-endpoint
+    /// request — a host shares its connection pool or sets its own budgets
+    /// here. The default client is bounded (see [`Self::new`]); an injected
+    /// client carries whatever timeouts it was built with, so build it with
+    /// `connect_timeout`/`timeout` unless the unbounded 0.5.22 behavior is
+    /// explicitly wanted. Mirrors `ResourceServerClient::with_http_client`
+    /// and `PdtRolesClient::with_client`.
+    pub fn with_http_client(mut self, client: Client) -> Self {
+        self.http_client = client;
+        self
     }
 
     /// Fetch OIDC discovery document with caching

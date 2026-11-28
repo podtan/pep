@@ -58,7 +58,7 @@ pep = { version = "0.5", features = ["oidc", "axum", "config", "rfc9728"] }
 behavioral hardening ship as patch releases (0.5.x) and pinned consumers adopt
 them with a plain `cargo update` — no code changes, no coordinated cutover.
 Additive API surface has been ruled patch-class when it does not break existing
-call sites (see CHANGELOG rulings for 0.5.8 through 0.5.22). `PepError` is
+call sites (see CHANGELOG rulings for 0.5.8 through 0.5.23). `PepError` is
 `#[non_exhaustive]`: never exhaustive-match on it. Breaking changes, if ever
 needed, bump the minor line (0.6) — never inside 0.5.x.
 
@@ -168,6 +168,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     Ok(())
 }
+```
+
+#### IdP timeouts (0.5.23)
+
+`OidcClient` is bounded by default with the SAME budgets as
+`ResourceServerClient` — connect 5 s + total 15 s
+(`pep::oidc_client::DEFAULT_IDP_CONNECT_TIMEOUT` / `DEFAULT_IDP_TIMEOUT`) — on
+every discovery fetch and every token-endpoint request (code exchange, refresh,
+RFC 8693 exchange). A timed-out call fails closed with its existing error class
+instead of hanging. Tune the budgets or share a pool with `with_http_client`
+(your `reqwest::Client`, used verbatim):
+
+```rust
+let client = OidcClient::new()
+    .with_http_client(host_client); // optional
 ```
 
 ### Axum Integration

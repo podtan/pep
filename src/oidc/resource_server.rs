@@ -38,7 +38,10 @@ const BYPASS_PACE: Duration = Duration::from_secs(1);
 
 /// Default connect timeout for every IdP fetch made by
 /// [`ResourceServerClient`] — discovery, raw discovery, JWKS and userinfo
-/// (0.5.22).
+/// (0.5.22) — and by [`OidcClient`] (0.5.23): one budget for both IdP
+/// clients, no second set of constants to drift.
+///
+/// [`OidcClient`]: crate::oidc::client::OidcClient
 ///
 /// Until 0.5.21 the client was a bare `reqwest::Client::new()`, which has NO
 /// connect or total timeout. Discovery and JWKS are fetched lazily INSIDE the
@@ -51,14 +54,18 @@ const BYPASS_PACE: Duration = Duration::from_secs(1);
 pub const DEFAULT_IDP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Default total (end-to-end) request timeout for every IdP fetch made by
-/// [`ResourceServerClient`] (0.5.22). Hosts tune both budgets via
-/// [`ResourceServerClient::with_http_client`].
+/// [`ResourceServerClient`] (0.5.22) and every IdP round-trip made by
+/// [`OidcClient`] — discovery, authorization-code exchange, refresh-token
+/// renewal and RFC 8693 exchange (0.5.23). Hosts tune both budgets via
+/// [`ResourceServerClient::with_http_client`] / `OidcClient::with_http_client`.
 pub const DEFAULT_IDP_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The bounded default IdP client (see [`DEFAULT_IDP_CONNECT_TIMEOUT`] /
-/// [`DEFAULT_IDP_TIMEOUT`]). Panics only where `Client::new()` did — on a
-/// TLS backend that fails to initialise.
-fn default_http_client() -> Client {
+/// [`DEFAULT_IDP_TIMEOUT`]) — built here ONCE and used by both
+/// [`ResourceServerClient::new`] (0.5.22) and `OidcClient::new()` (0.5.23),
+/// so the two IdP clients cannot drift apart. Panics only where
+/// `Client::new()` did — on a TLS backend that fails to initialise.
+pub(crate) fn default_http_client() -> Client {
     Client::builder()
         .connect_timeout(DEFAULT_IDP_CONNECT_TIMEOUT)
         .timeout(DEFAULT_IDP_TIMEOUT)
