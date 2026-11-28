@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.5.22 — 2026-11-28
+
+**Ruling: patch-class** (pin `pep = "0.5"` unchanged; precedent: additive
+builder + behavior-change-under-ratified-direction, 0.5.21). Owner-directed
+fix relayed by Roshan (aether lane, payam 23759cd7): aether measured ~13 s per
+call; root cause = pep's `ResourceServerClient` fetching discovery + JWKS
+lazily INSIDE the first validated request (and again on every 1h expiry, per
+process) over a client with NO timeout — unbounded IdP latency on a user call.
+
+- **The IdP client is bounded by default.** `ResourceServerClient::new()` now
+  builds `connect_timeout(5s)` + `timeout(15s)` (`DEFAULT_IDP_CONNECT_TIMEOUT`
+  / `DEFAULT_IDP_TIMEOUT`). Every fetch rides it — discovery, raw discovery,
+  JWKS, userinfo. A timeout is a transport error: discovery/JWKS fail closed
+  (`OidcDiscovery` / `JwksFetch`); userinfo takes the byte-frozen retryable
+  503-class `AuthDegraded` arm (0.5.8 contract). Validation, caching and the
+  authz drain are untouched.
+- **`with_http_client(Client)`** — inject a host client verbatim (shared pool
+  or own budgets). Mirrors `PdtRolesClient::with_client`. An injected client
+  carries the timeouts it was built with.
+- **`warm(issuer)`** — one call fetching discovery + JWKS into the exact
+  caches `validate_jwt` reads, so hosts keep IdP latency off the first request
+  (replaces the two-call boot idiom). Errors = the underlying fetch errors; a
+  failed warm leaves the caches untouched (lazy retry on the next request).
+- Proof ships with the fix (`tests/idp_timeouts.rs`, 5 tests): the default
+  client fails closed inside the 15 s budget against a black-holed IdP (the
+  0.5.21 hang class); an injected 300 ms client bounds the discovery AND the
+  JWKS leg; a warmed client validates with ZERO IdP requests; defaults pinned.
+- NOT in scope, flagged: `OidcClient::new()` (src/oidc/client.rs:73) still
+  builds a bare `Client::new()` for token exchange / userinfo — same defect
+  class, separate ruling (broader blast radius: token-mint paths across
+  consumers).
+- Aether 0.3→0.5 consumer bump checked: test-green drop-in (Roshan's scratch
+  suite 59/0); no 0.5 behavior unsuited to a resource-server host — the 0.5.8
+  fail-closed AuthDegraded semantics and the 0.5.21 role-only merge are the
+  ratified contract.
+- **234 passed / 0 failed** (baseline 229 + 5).
+
 ## 0.5.21 — 2026-11-14
 
 **Ruling: patch-class** (pin `pep = "0.5"` unchanged). The authz drain —

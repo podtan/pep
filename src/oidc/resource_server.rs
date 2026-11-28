@@ -36,6 +36,36 @@ const FORCED_REFRESH_FAIL_INTERVAL: Duration = Duration::from_secs(2);
 /// capping the worst-case fetch rate at ~1/s per process per uri.
 const BYPASS_PACE: Duration = Duration::from_secs(1);
 
+/// Default connect timeout for every IdP fetch made by
+/// [`ResourceServerClient`] — discovery, raw discovery, JWKS and userinfo
+/// (0.5.22).
+///
+/// Until 0.5.21 the client was a bare `reqwest::Client::new()`, which has NO
+/// connect or total timeout. Discovery and JWKS are fetched lazily INSIDE the
+/// first validated request (and again on every 1h expiry, per process), so a
+/// slow or black-holed IdP put unbounded IdP latency on a user call (aether
+/// measured ~13 s/call — owner-directed fix, Roshan 23759cd7). Bounding the
+/// client bounds every fetch coherently; a timeout surfaces as the existing
+/// transport-error class (fail-closed; for userinfo the byte-frozen retryable
+/// 503-class `AuthDegraded` arm).
+pub const DEFAULT_IDP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default total (end-to-end) request timeout for every IdP fetch made by
+/// [`ResourceServerClient`] (0.5.22). Hosts tune both budgets via
+/// [`ResourceServerClient::with_http_client`].
+pub const DEFAULT_IDP_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The bounded default IdP client (see [`DEFAULT_IDP_CONNECT_TIMEOUT`] /
+/// [`DEFAULT_IDP_TIMEOUT`]). Panics only where `Client::new()` did — on a
+/// TLS backend that fails to initialise.
+fn default_http_client() -> Client {
+    Client::builder()
+        .connect_timeout(DEFAULT_IDP_CONNECT_TIMEOUT)
+        .timeout(DEFAULT_IDP_TIMEOUT)
+        .build()
+        .expect("reqwest client with default TLS backend")
+}
+
 /// Outcome of a forced-refresh attempt (0.5.13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForcedRefreshOutcome {
@@ -223,10 +253,20 @@ pub struct ResourceServerClient {
 }
 
 impl ResourceServerClient {
-    /// Create a new resource server client
+    /// Create a new resource server client.
+    ///
+    /// The IdP HTTP client is BOUNDED by default (0.5.22): connect
+    /// [`DEFAULT_IDP_CONNECT_TIMEOUT`] + total [`DEFAULT_IDP_TIMEOUT`] on
+    /// every fetch — discovery, raw discovery, JWKS and userinfo. A timeout
+    /// is a transport error: discovery/JWKS fail closed
+    /// (`OidcDiscovery` / `JwksFetch`); userinfo takes the byte-frozen
+    /// retryable 503-class `AuthDegraded` arm (0.5.8). Hosts that need other
+    /// budgets or a shared pool inject their own client with
+    /// [`Self::with_http_client`]. Call [`Self::warm`] at startup to keep IdP
+    /// latency off the first request entirely.
     pub fn new() -> Self {
         Self {
-            http_client: Client::new(),
+            http_client: default_http_client(),
             jwks_cache: Arc::new(RwLock::new(HashMap::new())),
             discovery_cache: Arc::new(RwLock::new(HashMap::new())),
             discovery_cache_raw: Arc::new(RwLock::new(HashMap::new())),
@@ -263,6 +303,35 @@ impl ResourceServerClient {
             .filter(|s| !s.is_empty())
             .collect();
         self
+    }
+
+    /// Inject a pre-built `reqwest::Client` for ALL IdP fetches (0.5.22).
+    ///
+    /// The client is used VERBATIM for discovery, raw discovery, JWKS and
+    /// userinfo — a host shares its connection pool or sets its own budgets
+    /// here. The default client is bounded (see [`Self::new`]); an injected
+    /// client carries whatever timeouts it was built with, so build it with
+    /// `connect_timeout`/`timeout` unless the unbounded 0.5.21 behavior is
+    /// explicitly wanted. Mirrors `PdtRolesClient::with_client`.
+    pub fn with_http_client(mut self, client: Client) -> Self {
+        self.http_client = client;
+        self
+    }
+
+    /// Warm the per-issuer caches: fetch discovery + JWKS for `issuer_url`
+    /// NOW so the first validated request pays no IdP latency (0.5.22).
+    ///
+    /// One-call replacement for the boot idiom
+    /// `get_discovery_document(issuer)` + `get_jwks(&doc.jwks_uri)`: both
+    /// documents land in the exact caches `validate_jwt` reads (discovery
+    /// 1h TTL; JWKS until expiry, rotation or forced refresh). Safe at
+    /// startup and on a schedule. Errors are the underlying fetch errors
+    /// (fail-closed): a failed warm leaves the caches untouched and the
+    /// next request retries lazily under the bounded client.
+    pub async fn warm(&self, issuer_url: &str) -> Result<()> {
+        let doc = self.get_discovery_document(issuer_url).await?;
+        self.get_jwks(&doc.jwks_uri).await?;
+        Ok(())
     }
 
     /// Fetch OIDC discovery document with caching

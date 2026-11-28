@@ -58,7 +58,7 @@ pep = { version = "0.5", features = ["oidc", "axum", "config", "rfc9728"] }
 behavioral hardening ship as patch releases (0.5.x) and pinned consumers adopt
 them with a plain `cargo update` — no code changes, no coordinated cutover.
 Additive API surface has been ruled patch-class when it does not break existing
-call sites (see CHANGELOG rulings for 0.5.8 through 0.5.21). `PepError` is
+call sites (see CHANGELOG rulings for 0.5.8 through 0.5.22). `PepError` is
 `#[non_exhaustive]`: never exhaustive-match on it. Breaking changes, if ever
 needed, bump the minor line (0.6) — never inside 0.5.x.
 
@@ -115,6 +115,19 @@ let client = pep::oidc_resource_server::ResourceServerClient::new()
 A token failing against the configured issuer is retried ONCE against its own
 `iss` — only if allowlisted; full validation must succeed, else the original
 error is returned (fail-closed).
+
+#### IdP timeouts and warm-up (0.5.22)
+
+The IdP client is bounded by default: connect 5 s + total 15 s on every
+discovery / JWKS / userinfo fetch. Tune the budgets or share a pool with
+`with_http_client` (your `reqwest::Client`, used verbatim), and keep IdP
+latency off the first request with `warm`:
+
+```rust
+let client = ResourceServerClient::new()
+    .with_http_client(host_client); // optional
+client.warm(&issuer_url).await?;    // discovery + JWKS into the caches validate reads
+```
 
 ### OIDC Client (Web Authentication Flow)
 
