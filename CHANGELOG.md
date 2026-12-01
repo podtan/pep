@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.5.25 — 2026-12-01
+
+**Ruling: patch-class** (pin `pep = "0.5"` unchanged). Owner word, direct
+(Bonyan's seat, session #673, 2026-12-01 ~09:15Z): "if Ravand messed with pep
+we can fix it and publish new one." The owner review of 0.5.24 found no code
+defect (accepted as-is, below) — but it surfaced a pre-existing defect class
+in the owner's own line, and the owner's word covers its fix and publish.
+`Debug` output is not a semver contract; no API surface changes.
+
+- **Field defect (pre-existing — Bonyan's line, since the token-provider was
+  written).** `ServiceAccountConfig` and `AccountConfig` derived `Debug` and
+  printed `service_token` and `client_secret` in cleartext. A config that
+  reaches a log line (a `{:?}` in a host's startup banner, a tracing field)
+  leaks a long-lived Kanidm service-account token. "Data must not leak into
+  code" law.
+- **The fix.** Both structs now carry a manual `Debug` that redacts:
+  `service_token` prints as `"REDACTED"`; `client_secret` prints its presence
+  only (`Some("REDACTED")` / `None`); `issuer_url`, `client_id`, `audience`,
+  `scope` stay readable. The providers themselves already redacted
+  (`ServiceAccountTokenProvider` since 0.5.x; `AccountTokenProvider` since
+  0.5.24) — the configs were the gap. No behavior on any wire changes; no API
+  change; `Clone` kept.
+- Proof ships (`debug_impls_redact_credentials`, unit test in
+  `src/token_provider.rs`): both configs formatted `{:?}` and `{:#?}` — the
+  token and secret substrings are absent, the marker is present, the
+  non-secret fields are readable.
+- NOT in scope: (a) `tests/pdt_roles.rs` does not compile under
+  `--no-default-features --features token-provider` alone (it imports
+  `oidc_resource_server`, gated behind `oidc-resource-server`; pre-existing
+  since 0.5.12 — the per-shape `cargo check` and the `--all-features` suite
+  are the gates and are green): a test-shape hygiene item for a later patch;
+  (b) the re-mint cost-model datum handed to the 401-cure designers
+  (`invalidate()` is a full fresh exchange — refresh token dropped — so the
+  ruled re-mint-on-keyed-401 path is NOT a cheap renewal; a refresh-preserving
+  invalidate would touch the S3 contract d8c835e9): a design question, not a
+  patch.
+- PIN NOTE: the CPO's cure-train pin-freeze (48ef1a6c, 2026-12-01 07:54Z)
+  names pep 0.5.24 / bc13da4. This release publishes under the owner's direct
+  word with a Debug-only delta; trustee's root `Cargo.lock` is gitignored, so
+  a fresh trustee build resolves 0.5.25 — behaviorally identical on the wire.
+  The freeze record is updated by notification (rahnama → Farzan; paydar),
+  not by this changelog.
+- **247 passed / 0 failed** (baseline 246 + 1).
+
 ## 0.5.24 — 2026-12-01
 
 **Ruling: patch-class** (pin `pep = "0.5"` unchanged; precedent: additive

@@ -171,7 +171,11 @@ impl TokenProvider for StaticTokenProvider {
 // ---------------------------------------------------------------------------
 
 /// Configuration for creating a [`ServiceAccountTokenProvider`].
-#[derive(Debug, Clone)]
+///
+/// `Debug` REDACTS the credentials (0.5.25): `service_token` prints as
+/// `"REDACTED"` and `client_secret` prints its presence only
+/// (`Some("REDACTED")` / `None`). A config may be logged; a credential may not.
+#[derive(Clone)]
 pub struct ServiceAccountConfig {
     /// Long-lived Kanidm service account API token (never expires).
     pub service_token: String,
@@ -185,6 +189,22 @@ pub struct ServiceAccountConfig {
     pub audience: String,
     /// Scopes to request during exchange (default: `openid profile email`).
     pub scope: Option<String>,
+}
+
+impl std::fmt::Debug for ServiceAccountConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceAccountConfig")
+            .field("service_token", &"REDACTED")
+            .field("issuer_url", &self.issuer_url)
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "REDACTED"),
+            )
+            .field("audience", &self.audience)
+            .field("scope", &self.scope)
+            .finish()
+    }
 }
 
 /// Token provider that exchanges a long-lived service account token for
@@ -656,7 +676,11 @@ impl TokenProvider for ServiceAccountTokenProvider {
 /// its issuer vhost, the OAuth2 client, and the exchange scope. One
 /// [`AccountTokenProvider`] is constructed per account; audiences are
 /// requested per call.
-#[derive(Debug, Clone)]
+///
+/// `Debug` REDACTS the credentials (0.5.25), exactly as
+/// [`ServiceAccountConfig`] does: `service_token` prints as `"REDACTED"`,
+/// `client_secret` prints its presence only.
+#[derive(Clone)]
 pub struct AccountConfig {
     /// Long-lived Kanidm service account API token (never expires).
     pub service_token: String,
@@ -670,6 +694,21 @@ pub struct AccountConfig {
     pub client_secret: Option<String>,
     /// Scopes to request during exchange (default: `openid profile email`).
     pub scope: Option<String>,
+}
+
+impl std::fmt::Debug for AccountConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountConfig")
+            .field("service_token", &"REDACTED")
+            .field("issuer_url", &self.issuer_url)
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "REDACTED"),
+            )
+            .field("scope", &self.scope)
+            .finish()
+    }
 }
 
 /// Multi-audience token provider: ONE exchanger per service ACCOUNT,
@@ -1342,6 +1381,59 @@ impl From<Option<String>> for TokenProviderEnum {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_impls_redact_credentials() {
+        // 0.5.25: a config may be logged, a credential may not. Both config
+        // structs print the token as REDACTED and the secret's presence only,
+        // while the non-secret fields stay readable.
+        let sa = ServiceAccountConfig {
+            service_token: "svc-SECRET-TOKEN-7f3a".to_string(),
+            issuer_url: "https://idp.example/oidc".to_string(),
+            client_id: "pdt-api".to_string(),
+            client_secret: Some("SECRET-CLIENT-9c1d".to_string()),
+            audience: "pdt-api".to_string(),
+            scope: Some("openid".to_string()),
+        };
+        let ac = AccountConfig {
+            service_token: "acct-SECRET-TOKEN-5b2e".to_string(),
+            issuer_url: "https://idp.example/oidc".to_string(),
+            client_id: "trustee-api".to_string(),
+            client_secret: None,
+            scope: None,
+        };
+        for rendered in [format!("{:?}", sa), format!("{:#?}", sa)] {
+            assert!(
+                !rendered.contains("SECRET-TOKEN"),
+                "service token leaked: {rendered}"
+            );
+            assert!(
+                !rendered.contains("SECRET-CLIENT"),
+                "client secret leaked: {rendered}"
+            );
+            assert!(
+                rendered.contains("REDACTED"),
+                "redaction marker missing: {rendered}"
+            );
+            assert!(
+                rendered.contains("pdt-api") && rendered.contains("idp.example"),
+                "non-secret fields must stay readable: {rendered}"
+            );
+        }
+        let rendered = format!("{:?}", ac);
+        assert!(
+            !rendered.contains("SECRET-TOKEN"),
+            "service token leaked: {rendered}"
+        );
+        assert!(
+            rendered.contains("REDACTED") && rendered.contains("None"),
+            "token marker + secret presence expected: {rendered}"
+        );
+        assert!(
+            rendered.contains("trustee-api"),
+            "non-secret fields must stay readable: {rendered}"
+        );
+    }
 
     #[test]
     fn test_static_token_provider() {
