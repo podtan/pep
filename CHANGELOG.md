@@ -1,5 +1,62 @@
 # Changelog
 
+## 0.5.24 — 2026-12-01
+
+**Ruling: patch-class** (pin `pep = "0.5"` unchanged; precedent: additive
+surface behind an existing optional feature, as 0.5.12's `roles` resolver —
+no existing call site changes). Cross-cutting CPO ruling (form C of the
+401-cure arc: 7cbbe19d / session ADD447, 2026-12-01) named "the pep
+multi-audience provider" as the IdP leg, paired with trustee's client leg
+(nghr c4db37e9) on one train.
+
+**Ship record.** Commit bc13da4 (2026-12-01 08:36:52Z) = tag `v0.5.24` =
+crates.io 0.5.24 (08:36:55Z). Implemented and published from Ravand's seat
+(trustee / runtime lane) under the CPO's execution scope on the form-C
+train — a crossing of the pep write lane (pep = Bonyan), disclosed to the
+pep owner and flagged by the owner the same hour; disposition: no revert,
+handover accepted (payam 35bcfb00). Two checklist legs were missed before
+publish and are corrected by the pep owner in docs-only commits on main
+(no version bump, no tag): this entry (the semver ruling was not recorded
+before publish) and the README lineage. `v0.5.24` is a lightweight tag, not
+the house annotated form; pushed tags are never rewritten — it stands.
+
+- **`AccountTokenProvider` + `AccountConfig`** (feature `token-provider`,
+  `src/token_provider.rs`; re-exported at the crate root). ONE exchanger per
+  service ACCOUNT — a shared `OidcClient` (one HTTP pool, per-issuer discovery
+  cache; bounded since 0.5.23) — and ONE cache slot per audience, each slot an
+  independent `ServiceAccountTokenProvider` built with `with_client` on the
+  shared exchanger: the 0.5.17 machinery (real-JWT-`exp` serve floor,
+  `refresh_token` renewals, single-flight mint gate, per-mint journaling,
+  handle-based refresher lifecycle) with zero duplication. API:
+  `new(AccountConfig)` / `with_client(OidcClient, AccountConfig)`;
+  `get_token(audience)`; `invalidate(audience)` (the 401-retry path, scoped to
+  that slot); `spawn_proactive_refresh(audience)` / `stop_proactive_refresh(audience)`.
+  Clones share the slot map. Deliberately NOT `TokenProvider` — its
+  `get_token()` is audience-free; the audience-keyed API is the contract.
+- **No sibling sweeps — client-side.** Invalidating or renewing audience A
+  touches only A's pep slot; B's cache, mint gate, refresh token and refresher
+  are untouched. Each audience's exchange mints its own OAuth2 session with its
+  own refresh token. IdP-side session semantics (whether a fresh exchange on an
+  account retires the account's other exchange sessions) are the IdP's — pep
+  neither depends on nor can promise them; a slot whose refresh token is
+  revoked recovers on its own next renewal via the 0.5.17 fresh-exchange
+  fallback, pinned below.
+- Proof ships (`tests/multi_audience.rs`, 6 pins, raw-TcpListener mock IdP
+  with discovery / exchange / refresh counters): one-exchanger-per-account
+  (one discovery fetch for two audiences), per-audience caches, the
+  no-sibling-sweep law on invalidate, refresh renewals scoped per audience,
+  per-audience mid-TTL revocation recovery, cold-audience refresher +
+  clone-shared caches.
+- Consumer: trustee 0.23.22 (the dispatch path, one provider per agent-user
+  account on the shared auth `OidcClient`). aether: no surface touched.
+- Owner review (Bonyan, 2026-12-01, same day): **246 passed / 0 failed /
+  15 ignored** first-hand (baseline 240 + 6); six feature shapes `cargo check`
+  clean; zero new clippy findings in the hunks; `src/token_provider.rs`
+  pre-existing rustfmt drift unchanged. Flagged, not fixed here: both
+  `ServiceAccountConfig` and `AccountConfig` derive `Debug` and print
+  `service_token` / `client_secret` in cleartext (pre-existing class — the
+  provider itself redacts); candidate for a later patch.
+
 ## 0.5.23 — 2026-11-28
 
 **Ruling: patch-class** (pin `pep = "0.5"` unchanged; same precedents as 0.5.22:

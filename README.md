@@ -58,7 +58,7 @@ pep = { version = "0.5", features = ["oidc", "axum", "config", "rfc9728"] }
 behavioral hardening ship as patch releases (0.5.x) and pinned consumers adopt
 them with a plain `cargo update` — no code changes, no coordinated cutover.
 Additive API surface has been ruled patch-class when it does not break existing
-call sites (see CHANGELOG rulings for 0.5.8 through 0.5.23). `PepError` is
+call sites (see CHANGELOG rulings for 0.5.8 through 0.5.24). `PepError` is
 `#[non_exhaustive]`: never exhaustive-match on it. Breaking changes, if ever
 needed, bump the minor line (0.6) — never inside 0.5.x.
 
@@ -184,6 +184,31 @@ instead of hanging. Tune the budgets or share a pool with `with_http_client`
 let client = OidcClient::new()
     .with_http_client(host_client); // optional
 ```
+
+#### Multi-audience account provider (0.5.24, feature `token-provider`)
+
+ONE exchanger per service account, one token cache per audience. Every
+audience slot is an independent `ServiceAccountTokenProvider` on a shared
+`OidcClient` (one pool, per-issuer discovery cache), so renewals ride the
+`refresh_token` grant and a fresh RFC 8693 exchange runs only on a slot's
+first mint or after its own refresh token is rejected:
+
+```rust
+let provider = AccountTokenProvider::with_client(oidc_client.clone(), AccountConfig {
+    service_token,                          // the account's long-lived service token
+    issuer_url,                            // THIS account's exchange issuer (Kanidm binds exchange to the origin)
+    client_id,
+    client_secret: None,                   // public client
+    scope: Some("openid groups".into()),
+});
+let token = provider.get_token("pdt-api").await?; // audience-keyed — deliberately not `TokenProvider`
+provider.invalidate("pdt-api").await;          // the 401-retry path: drops ONLY this audience's slot
+provider.spawn_proactive_refresh("pdt-api");    // one refresher per audience; stop_proactive_refresh(audience)
+```
+
+Invalidating or renewing one audience never touches a sibling's cache, mint
+gate, refresh token or refresher (client-side). Clones share the slot map —
+one provider, one cache, per account.
 
 ### Axum Integration
 
