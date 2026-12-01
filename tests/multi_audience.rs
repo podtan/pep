@@ -1,4 +1,4 @@
-//! Multi-audience account provider integration tests (pep 0.5.21, form C).
+//! Multi-audience account provider integration tests (pep 0.5.24, form C).
 //!
 //! Acceptance criteria under test (CPO ruling 7cbbe19d / session ADD447,
 //! 2026-12-01 — the IdP leg of the 401-cure arc, paired with trustee
@@ -313,7 +313,11 @@ async fn refresh_renewals_are_scoped_per_audience() {
 
     // B's first mint is its OWN exchange — A's renewal never pre-minted B.
     let b1 = provider.get_token("aud-b").await.unwrap();
-    assert_eq!(idp.exchange_count(), 2, "B's first mint is its own exchange");
+    assert_eq!(
+        idp.exchange_count(),
+        2,
+        "B's first mint is its own exchange"
+    );
     assert_ne!(b1, a2);
     assert_eq!(idp.refresh_count(), 1, "B's mint did not renew A");
 

@@ -691,11 +691,14 @@ pub struct AccountConfig {
 ///   caching, `refresh_token` renewals (same OAuth2 session renewed, no
 ///   churn), the single-flight mint gate, per-mint journaling, and the
 ///   handle-based refresher lifecycle.
-/// - NO SIBLING SWEEPS: renewing or invalidating audience A touches only
-///   A's slot — B's cache, mint gate, refresh token, and refresher are
-///   untouched (each audience's exchange mints its OWN OAuth2 session with
-///   its OWN refresh token, so sibling sessions are independent by
-///   construction).
+/// - NO SIBLING SWEEPS (client-side): renewing or invalidating audience A
+///   touches only A's slot — B's cache, mint gate, refresh token, and
+///   refresher are untouched. Each audience's exchange mints its OWN OAuth2
+///   session with its OWN refresh token. IdP-side session semantics (whether
+///   a fresh exchange on an account retires the account's other exchange
+///   sessions) are the IdP's — this provider neither depends on nor can
+///   promise them; a slot whose refresh token is rejected recovers on its own
+///   next renewal via the 0.5.17 fresh-exchange fallback.
 ///
 /// Deliberately does NOT implement [`TokenProvider`]: the trait's
 /// `get_token()` is audience-free, and a multi-audience provider must never
