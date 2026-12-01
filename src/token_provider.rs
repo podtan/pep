@@ -647,6 +647,193 @@ impl TokenProvider for ServiceAccountTokenProvider {
 }
 
 // ---------------------------------------------------------------------------
+// AccountTokenProvider (multi-audience — form C, CPO ruling 7cbbe19d/ADD447)
+// ---------------------------------------------------------------------------
+
+/// Audience-independent configuration for one service ACCOUNT.
+///
+/// Everything except the audience: the account's long-lived service token,
+/// its issuer vhost, the OAuth2 client, and the exchange scope. One
+/// [`AccountTokenProvider`] is constructed per account; audiences are
+/// requested per call.
+#[derive(Debug, Clone)]
+pub struct AccountConfig {
+    /// Long-lived Kanidm service account API token (never expires).
+    pub service_token: String,
+    /// OIDC issuer URL for THIS account's exchange vhost (Kanidm binds
+    /// token exchange to the client origin — per-account, may differ
+    /// between accounts of the same IdP).
+    pub issuer_url: String,
+    /// OAuth2 client ID.
+    pub client_id: String,
+    /// OAuth2 client secret (optional for public clients).
+    pub client_secret: Option<String>,
+    /// Scopes to request during exchange (default: `openid profile email`).
+    pub scope: Option<String>,
+}
+
+/// Multi-audience token provider: ONE exchanger per service ACCOUNT,
+/// a per-audience token cache, renewals via the `refresh_token` grant.
+///
+/// Form C of the 401-cure arc (CPO ruling 7cbbe19d / session ADD447,
+/// 2026-12-01): the trustee dispatch path (auth.rs `exchange_agent_token`)
+/// was a hand-rolled per-dispatch RFC 8693 exchange — a NEW OAuth2 session
+/// minted on every cache miss/rebuild, making the impersonation surface a
+/// session-churn SOURCE as well as a revocation victim. This provider is
+/// the account-shaped primitive that path refactors onto.
+///
+/// Structure:
+/// - ONE [`OidcClient`] per account (the exchanger: shared HTTP connection
+///   pool + discovery cache, keyed per issuer).
+/// - ONE cache slot per audience, each an independent
+///   [`ServiceAccountTokenProvider`] built on the shared exchanger — so
+///   every slot inherits the proven 0.5.17 machinery: real-JWT-`exp`
+///   caching, `refresh_token` renewals (same OAuth2 session renewed, no
+///   churn), the single-flight mint gate, per-mint journaling, and the
+///   handle-based refresher lifecycle.
+/// - NO SIBLING SWEEPS: renewing or invalidating audience A touches only
+///   A's slot — B's cache, mint gate, refresh token, and refresher are
+///   untouched (each audience's exchange mints its OWN OAuth2 session with
+///   its OWN refresh token, so sibling sessions are independent by
+///   construction).
+///
+/// Deliberately does NOT implement [`TokenProvider`]: the trait's
+/// `get_token()` is audience-free, and a multi-audience provider must never
+/// guess an audience. The audience-keyed API below IS the contract.
+#[derive(Clone)]
+pub struct AccountTokenProvider {
+    oidc_client: OidcClient,
+    account: AccountConfig,
+    slots: Arc<RwLock<std::collections::HashMap<String, ServiceAccountTokenProvider>>>,
+}
+
+impl std::fmt::Debug for AccountTokenProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccountTokenProvider")
+            .field("issuer_url", &self.account.issuer_url)
+            .field("client_id", &self.account.client_id)
+            .finish()
+    }
+}
+
+impl AccountTokenProvider {
+    /// Create a new multi-audience account provider.
+    pub fn new(account: AccountConfig) -> Self {
+        Self::with_client(OidcClient::new(), account)
+    }
+
+    /// Create with a shared [`OidcClient`] (the ONE exchanger per account:
+    /// one HTTP pool + one discovery cache shared by every audience slot).
+    pub fn with_client(oidc_client: OidcClient, account: AccountConfig) -> Self {
+        Self {
+            oidc_client,
+            account,
+            slots: Arc::new(RwLock::new(std::collections::HashMap::new())),
+        }
+    }
+
+    /// The per-audience slot config: the account's bits + THIS audience.
+    fn slot_config(&self, audience: &str) -> ServiceAccountConfig {
+        ServiceAccountConfig {
+            service_token: self.account.service_token.clone(),
+            issuer_url: self.account.issuer_url.clone(),
+            client_id: self.account.client_id.clone(),
+            client_secret: self.account.client_secret.clone(),
+            audience: audience.to_string(),
+            scope: self.account.scope.clone(),
+        }
+    }
+
+    /// Get-or-create THIS audience's slot (double-checked: the write lock is
+    /// taken only on a miss, and the entry re-checked inside it so a racing
+    /// creator wins and everyone clones the same slot).
+    async fn slot_for(&self, audience: &str) -> ServiceAccountTokenProvider {
+        {
+            let slots = self.slots.read().await;
+            if let Some(slot) = slots.get(audience) {
+                return slot.clone();
+            }
+        }
+        let mut slots = self.slots.write().await;
+        slots
+            .entry(audience.to_string())
+            .or_insert_with(|| {
+                ServiceAccountTokenProvider::with_client(
+                    self.oidc_client.clone(),
+                    self.slot_config(audience),
+                )
+            })
+            .clone()
+    }
+
+    /// Return a valid access token for ONE audience.
+    ///
+    /// Only this audience's slot mints or renews — sibling audiences are
+    /// neither consulted nor touched (the no-sibling-sweep law).
+    pub async fn get_token(&self, audience: &str) -> Result<String> {
+        self.slot_for(audience).await.get_token().await
+    }
+
+    /// Drop ONE audience's cached token; its next [`Self::get_token`] runs a
+    /// fresh exchange (the 401-retry path). Sibling audiences keep their
+    /// cached tokens — an invalidation is scoped to the audience whose
+    /// token was rejected, never an account-wide sweep.
+    pub async fn invalidate(&self, audience: &str) {
+        let slot = {
+            let slots = self.slots.read().await;
+            slots.get(audience).cloned()
+        };
+        // No slot = nothing cached for this audience = nothing to drop.
+        if let Some(slot) = slot {
+            slot.invalidate().await;
+        }
+    }
+
+    /// Spawn the proactive refresher for ONE audience's slot (delegates to
+    /// the slot's handle-based 0.5.17 lifecycle: re-calling on the same
+    /// audience aborts the previous task — one live refresher per slot,
+    /// ever). Sibling audiences' refreshers are unaffected.
+    pub fn spawn_proactive_refresh(&self, audience: &str) -> tokio::task::JoinHandle<()> {
+        // block-free: slot creation is sync-under-the-hood only in the
+        // async sense — use try-read first, fall back to the runtime.
+        // We cannot `.await` in a sync fn, so delegate via the slot map
+        // when present; on a cold audience the refresher task itself
+        // performs the first get_token (which creates the slot).
+        if let Ok(slots) = self.slots.try_read() {
+            if let Some(slot) = slots.get(audience) {
+                return slot.spawn_proactive_refresh();
+            }
+        }
+        // Cold audience: spawn a task that creates the slot, starts its
+        // refresher, and then parks on it (the slot's own refresher loop
+        // keeps the cache warm from then on).
+        let this = self.clone();
+        let audience = audience.to_string();
+        tokio::spawn(async move {
+            let slot = this.slot_for(&audience).await;
+            let inner = slot.spawn_proactive_refresh();
+            // Keep THIS task alive as the cold-start parent; the slot's
+            // refresher does the work. If the parent is aborted, the
+            // slot's refresher lives on (handle-based lifecycle) and a
+            // re-call re-registers — no leak, no orphan mint.
+            let _ = inner.await;
+        })
+    }
+
+    /// Explicit teardown of ONE audience's proactive refresher (no-op when
+    /// the audience has no slot or no live refresher). Siblings unaffected.
+    pub async fn stop_proactive_refresh(&self, audience: &str) {
+        let slot = {
+            let slots = self.slots.read().await;
+            slots.get(audience).cloned()
+        };
+        if let Some(slot) = slot {
+            slot.stop_proactive_refresh().await;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // InteractiveTokenProvider (stub)
 // ---------------------------------------------------------------------------
 

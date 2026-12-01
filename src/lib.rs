@@ -129,6 +129,7 @@ pub mod roles;
 pub use token_provider::{
     TokenProvider, TokenProviderEnum,
     StaticTokenProvider, ServiceAccountTokenProvider, ServiceAccountConfig,
+    AccountTokenProvider, AccountConfig,
     InteractiveConfig, InteractiveTokenProvider,
     Attempt, with_token_retry,
 };
