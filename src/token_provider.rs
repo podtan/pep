@@ -8,6 +8,7 @@
 //! Enum dispatch via `TokenProviderEnum` for dynamic selection.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, RwLock};
 use tracing;
@@ -221,6 +222,22 @@ pub struct ServiceAccountTokenProvider {
     /// the refresh horizon (fleet herd desync; see
     /// [`Self::REFRESH_JITTER_SECS`]).
     refresh_jitter_secs: u64,
+    /// F3 circuit breaker (0.5.26, CPO ADD461): consecutive credential-
+    /// rejection failures on the mint paths (the IdP ANSWERED and rejected —
+    /// `PepError::is_credential_rejected`). Reset by ANY successful mint and
+    /// by non-credential failures (transport/5xx are IdP weather, not
+    /// credential evidence). Clones share the counter — the refresher and
+    /// the reactive path report into the same breaker.
+    auth_failures: Arc<AtomicU32>,
+    /// F3 circuit breaker: the credential is DEAD — the IdP rejected it
+    /// [`Self::DEAD_CREDENTIAL_THRESHOLD`] consecutive times. The proactive
+    /// refresher STOPS (the loop breaks; re-spawns no-op on this flag) and
+    /// `get_token()` fails loud with [`PepError::CredentialDead`] WITHOUT
+    /// another IdP round-trip. Terminal for this provider instance: the
+    /// credential bytes live in the provider config, so remediation is a
+    /// re-mint + a new provider (restart / loader rebuild). Clones share
+    /// the flag.
+    dead: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for ServiceAccountTokenProvider {
@@ -258,6 +275,19 @@ impl ServiceAccountTokenProvider {
     /// leg L1: "jitter ±15s fleet-wide to avoid herd").
     pub const REFRESH_JITTER_SECS: u64 = 15;
 
+    /// F3 circuit breaker trip point (CPO ADD461, 2026-12-05): after this
+    /// many CONSECUTIVE credential rejections on the mint paths, the
+    /// credential is marked dead and the proactive refresher STOPS — never
+    /// a 5-s loop forever. The 54-hour specimen (the nox trustee web
+    /// process presenting a deleted PAT in a 5-s loop, 75,630 rejections on
+    /// the IdP wire, the IdP degrading for everyone) becomes ≤3 rejections
+    /// inside ~15 seconds. Three, not one: a SINGLE rejection must not kill
+    /// a credential on an IdP hiccup, and the revocation-window class
+    /// (fb82b866) shows refresh-grant rejections that a fresh exchange
+    /// survives — the breaker counts only ROUNDS that ended in a rejection
+    /// of the credential itself, and any successful mint resets the count.
+    pub const DEAD_CREDENTIAL_THRESHOLD: u32 = 3;
+
     /// Create a new service account token provider.
     pub fn new(config: ServiceAccountConfig) -> Self {
         Self {
@@ -267,6 +297,8 @@ impl ServiceAccountTokenProvider {
             mint_gate: Arc::new(Mutex::new(())),
             refresher: Arc::new(Mutex::new(None)),
             refresh_jitter_secs: Self::draw_jitter(),
+            auth_failures: Arc::new(AtomicU32::new(0)),
+            dead: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -280,6 +312,8 @@ impl ServiceAccountTokenProvider {
             mint_gate: Arc::new(Mutex::new(())),
             refresher: Arc::new(Mutex::new(None)),
             refresh_jitter_secs: Self::draw_jitter(),
+            auth_failures: Arc::new(AtomicU32::new(0)),
+            dead: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -301,6 +335,73 @@ impl ServiceAccountTokenProvider {
     /// re-check, or the jitter would no-op.
     fn refresh_horizon(&self) -> u64 {
         Self::PROACTIVE_REFRESH_SECS + self.refresh_jitter_secs
+    }
+
+    /// F3 — reset the circuit breaker (a successful mint is the
+    /// counterexample: the credential is demonstrably alive).
+    fn clear_circuit_breaker(&self) {
+        self.auth_failures.store(0, Ordering::Relaxed);
+        self.dead.store(false, Ordering::Relaxed);
+    }
+
+    /// F3 observability: has the circuit breaker marked this credential
+    /// DEAD? True = the proactive refresher has stopped and `get_token()`
+    /// fails with [`PepError::CredentialDead`] until the provider is
+    /// rebuilt on a re-minted credential.
+    pub fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::Relaxed)
+    }
+
+    /// F3 observability: the current consecutive credential-rejection count
+    /// (0 after any successful mint or non-credential failure).
+    pub fn auth_failure_count(&self) -> u32 {
+        self.auth_failures.load(Ordering::Relaxed)
+    }
+
+    /// F3 — the circuit breaker's round accounting. Returns `true` when the
+    /// breaker TRIPPED on this failure (the caller must stop the loop).
+    ///
+    /// A credential rejection (`PepError::is_credential_rejected`: the IdP
+    /// ANSWERED a mint path and rejected the presented token — 400/401/403)
+    /// increments the consecutive-failure count; reaching
+    /// [`Self::DEAD_CREDENTIAL_THRESHOLD`] marks the credential DEAD and
+    /// trips. ANY other outcome resets the count: a successful mint (the
+    /// counterexample) and non-credential failures alike — transport errors
+    /// and 5xx are IdP weather (the revocation-window class, fb82b866:
+    /// wait it out), never credential evidence.
+    fn note_refresh_failure(&self, e: &PepError) -> bool {
+        if !e.is_credential_rejected() {
+            self.auth_failures.store(0, Ordering::Relaxed);
+            return false;
+        }
+        let n = self.auth_failures.fetch_add(1, Ordering::Relaxed) + 1;
+        if n < Self::DEAD_CREDENTIAL_THRESHOLD {
+            tracing::warn!(
+                audience = %self.config.audience,
+                failure = n,
+                threshold = Self::DEAD_CREDENTIAL_THRESHOLD,
+                error = %e,
+                "pep: IdP REJECTED the credential on a mint path ({n}/{}) — the proactive \
+                 refresher retries before the F3 circuit breaker trips",
+                Self::DEAD_CREDENTIAL_THRESHOLD
+            );
+            return false;
+        }
+        self.dead.store(true, Ordering::Relaxed);
+        // THE LOUD SURFACE (CPO ADD461 F3): error-level, named, with the
+        // remediation. This is the log half; the session-surface half is
+        // get_token()'s CredentialDead short-circuit.
+        tracing::error!(
+            audience = %self.config.audience,
+            failures = n,
+            error = %e,
+            "pep: CREDENTIAL DEAD — the IdP rejected it {n} consecutive times on the mint \
+             paths; the proactive refresher has STOPPED (F3 circuit breaker — never a 5-s \
+             loop forever; the 54-h / 75,630-rejection specimen). get_token() now fails \
+             loud with CredentialDead until the credential is re-minted and the provider \
+             rebuilt."
+        );
+        true
     }
 
     /// Per-mint journal (0.5.13 normative; failures included on the
@@ -443,6 +544,9 @@ impl ServiceAccountTokenProvider {
                         "pep: token renewed via refresh_token grant (same session, no churn)"
                     );
                     *self.cache.write().await = Some(cached);
+                    // F3: a successful mint is the counterexample that clears
+                    // the breaker — the credential is demonstrably alive.
+                    self.clear_circuit_breaker();
                     return Ok(());
                 }
                 Err(PepError::TokenRefreshFailed { status, detail })
@@ -479,6 +583,9 @@ impl ServiceAccountTokenProvider {
         match self.exchange().await {
             Ok(cached) => {
                 *self.cache.write().await = Some(cached);
+                // F3: a successful mint is the counterexample that clears
+                // the breaker — the credential is demonstrably alive.
+                self.clear_circuit_breaker();
                 Ok(())
             }
             Err(e) => {
@@ -513,6 +620,20 @@ impl ServiceAccountTokenProvider {
     /// `get_token()` still fails LOUD if the cache empties and the IdP stays
     /// down (fail-closed; never a lying empty/success).
     ///
+    /// F3 CIRCUIT BREAKER (0.5.26, CPO ADD461 — the 54-hour darkness root
+    /// cause): the 5-s retry is no longer forever. A round that ends in the
+    /// IdP REJECTING the credential (400/401/403 on the refresh grant or the
+    /// fallback exchange — `PepError::is_credential_rejected`) increments a
+    /// consecutive-failure counter; at [`Self::DEAD_CREDENTIAL_THRESHOLD`]
+    /// the credential is marked DEAD, the loop BREAKS (the task ends), and
+    /// `get_token()` fails loud with [`PepError::CredentialDead`] from then
+    /// on. Non-credential failures (transport, 5xx — the revocation-window
+    /// weather class) and any successful mint reset the counter: a healthy
+    /// credential can never be killed by an IdP outage. A loader rebuild
+    /// that re-spawns the refresher on a dead credential no-ops immediately
+    /// (the loop checks the dead flag first) — re-spawning cannot resurrect
+    /// the hammering.
+    ///
     /// Lifecycle (0.5.17, HANDLE-BASED — owner work order leg 2): calling
     /// this again on the same provider (or a clone of it — clones share the
     /// slot) ABORTS the previous refresher before spawning the new one, so
@@ -529,6 +650,18 @@ impl ServiceAccountTokenProvider {
         let this = self.clone();
         let handle = tokio::spawn(async move {
             loop {
+                // F3: a dead credential's refresher never runs again —
+                // covers the re-spawn-after-trip path (loader rebuilds call
+                // this every rebuild; the handle-based lifecycle aborts the
+                // old task, but the old task may have already exited on the
+                // breaker, and a fresh spawn must not restart the hammer).
+                if this.dead.load(Ordering::Relaxed) {
+                    tracing::debug!(
+                        audience = %this.config.audience,
+                        "pep: refresher spawn on a DEAD credential — no-op (F3 circuit breaker)"
+                    );
+                    return;
+                }
                 // Sleep until the T-90s horizon (or renew now if the
                 // cache is empty / already at horizon).
                 let wait = {
@@ -544,6 +677,11 @@ impl ServiceAccountTokenProvider {
                     tokio::time::sleep(wait).await;
                 }
                 if let Err(e) = this.refresh_cache().await {
+                    if this.note_refresh_failure(&e) {
+                        // Breaker tripped: the credential is marked dead,
+                        // the loud error is already logged — the loop STOPS.
+                        return;
+                    }
                     tracing::warn!(
                         audience = %this.config.audience,
                         error = %e,
@@ -607,6 +745,21 @@ impl ServiceAccountTokenProvider {
 
 impl TokenProvider for ServiceAccountTokenProvider {
     async fn get_token(&self) -> Result<String> {
+        // F3 circuit breaker — the DEAD short-circuit (the "session surface"
+        // half of the loud-surfacing requirement): a credential the IdP has
+        // reported gone DEAD_CREDENTIAL_THRESHOLD consecutive times fails
+        // EVERY caller LOUD and NAMED, with ZERO further IdP round-trips.
+        // The 401-retry-once path composes correctly: the client's 401
+        // handler calls invalidate() (cache drop only — see below), the next
+        // get_token() lands here and fails fast instead of re-hammering the
+        // IdP per request.
+        if self.dead.load(Ordering::Relaxed) {
+            return Err(PepError::CredentialDead {
+                audience: self.config.audience.clone(),
+                failures: self.auth_failures.load(Ordering::Relaxed),
+                detail: "the IdP rejected the credential on every mint attempt; the proactive refresher stopped (F3 circuit breaker)".into(),
+            });
+        }
         // Fast path: serve the cached token ONLY if it outlives THIS
         // instance's refresh horizon (fixed floor + per-instance jitter).
         // A token this close to death can expire mid-request — the exact
@@ -635,6 +788,12 @@ impl TokenProvider for ServiceAccountTokenProvider {
     /// Drop the cached token; the next `get_token()` performs a full
     /// RFC 8693 exchange. Used by HTTP clients for the single
     /// retry-on-401 pattern.
+    ///
+    /// F3 contract: this does NOT clear the dead mark. A credential the
+    /// breaker has killed stays dead for this provider instance — the
+    /// retry-once path must get the fast named failure, not a fresh
+    /// round of IdP hammering per request. (The mark is terminal by
+    /// design: remediation is a re-mint + a new provider instance.)
     async fn invalidate(&self) {
         let mut cache = self.cache.write().await;
         if cache.take().is_some() {

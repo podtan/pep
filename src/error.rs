@@ -37,6 +37,34 @@ pub enum PepError {
     #[error("Token refresh failed: {status} {detail}")]
     TokenRefreshFailed { status: u16, detail: String },
 
+    /// The RFC 8693 token-exchange endpoint answered with a non-success
+    /// status (0.5.26, F3 circuit breaker). The refresh grant already had a
+    /// status-carrying variant; the exchange path folded the status into a
+    /// string, which made "the IdP REJECTED the credential" (4xx — counts
+    /// toward the breaker) indistinguishable from "the IdP is degraded"
+    /// (5xx/transport — must never count). Carries the status + the
+    /// redacted body class, same redaction contract as the refresh variant.
+    #[error("Token exchange failed: {status} {detail}")]
+    TokenExchangeFailed { status: u16, detail: String },
+
+    /// The credential is DEAD (0.5.26, F3 circuit breaker): the IdP rejected
+    /// it [`crate::token_provider::ServiceAccountTokenProvider::DEAD_CREDENTIAL_THRESHOLD`]
+    /// consecutive times on the mint paths (revoked/deleted PAT, expired
+    /// session — the SessionExpired / "grace window has passed" class). The
+    /// proactive refresher has STOPPED (never a 5-s loop forever — the 54-h
+    /// / 75,630-rejection specimen, CPO ADD461 F3); every `get_token()` on
+    /// this provider instance fails LOUD with this error WITHOUT another
+    /// IdP round-trip. Terminal for this provider instance by design: the
+    /// credential bytes live in the provider config, so remediation is a
+    /// re-mint + a new provider (process restart / loader rebuild), not a
+    /// silent retry.
+    #[error("credential dead (audience {audience}): the IdP rejected it {failures} consecutive times ({detail}) — the proactive refresher stopped; remint/rebind the credential and rebuild the provider")]
+    CredentialDead {
+        audience: String,
+        failures: u32,
+        detail: String,
+    },
+
     #[error("Userinfo endpoint error: {0}")]
     Userinfo(String),
 
@@ -72,6 +100,24 @@ impl PepError {
     pub fn retryable(&self) -> bool {
         match self {
             PepError::AuthDegraded { retryable, .. } => *retryable,
+            _ => false,
+        }
+    }
+
+    /// True when this error is the IdP ANSWERING a mint path (refresh grant
+    /// or RFC 8693 exchange) with a REJECTION of the presented credential —
+    /// 400/401/403 from the token endpoint (0.5.26, F3 circuit breaker).
+    /// This is credential evidence: the IdP saw the token and said gone.
+    /// Deliberately NOT credential evidence: transport errors (the request
+    /// never reached a handler) and 5xx (the IdP is degraded — the
+    /// revocation-window class, fb82b866: wait it out, never kill a healthy
+    /// credential for an IdP outage).
+    pub fn is_credential_rejected(&self) -> bool {
+        match self {
+            PepError::TokenRefreshFailed { status, .. }
+            | PepError::TokenExchangeFailed { status, .. } => {
+                matches!(status, 400 | 401 | 403)
+            }
             _ => false,
         }
     }
