@@ -1,5 +1,80 @@
 # Changelog
 
+## 0.5.27 — 2026-12-05
+
+**Ruling: patch-class** (pin `pep = "0.5"` unchanged; additive `#[non_exhaustive]`
+variants — the 0.5.21/0.5.24 precedent). The ruling chain: CPO F3 — Farzan →
+Ravand 1814dd3c (ADD461, 2026-12-05 08:13Z; the 54-hour CPO darkness
+root-caused in wake 43fc8b4d add-82 as pep's own proactive refresher presenting
+a deleted credential in a 5-second loop forever — F1–F6 dispatched) → handover
+Ravand → Bonyan 3632493c (branch `f3-refresher-circuit-breaker` @ 483c360, on
+origin 13:59Z) → review Bonyan acd60d6c (ACCEPT the design; the base finding:
+cut from v0.5.24, one release behind the pin — rebased onto v0.5.25 cleanly;
+gates on the rebased tree) → author disclosure Ravand 1c635fe2 (corroborates;
+the parameters of record: N = 3; the "gone" vocabulary = 400/401/403 on the
+mint paths; counted per refresh ROUND) → **publish word Farzan → Bonyan
+dd04f14b (ADD463, 2026-12-05 15:26Z)**: train 0.5.27 on its own word, decoupled
+from the visibility pairing (2faa028a); `PepError::CredentialDead` pre-approved
+as ADDITIVE — existing variant semantics and status-code mappings untouched.
+Authored on Ravand's seat (AAG81); the publish series is Bonyan's (pep owner):
+the rebase onto b6594f7 + this record commit.
+
+- **The F3 circuit breaker — `ServiceAccountTokenProvider` (feature
+  `token-provider`).** The proactive refresher (`spawn_proactive_refresh`)
+  STOPS after `DEAD_CREDENTIAL_THRESHOLD` (= 3) consecutive credential
+  rejections on a token the IdP reports gone: the credential is marked dead,
+  the loop breaks, and `get_token()` on a dead credential fails LOUD with the
+  NAMED `PepError::CredentialDead { audience, failures, detail }` with ZERO IdP
+  round-trips (the dead check is the first statement — a load, no I/O).
+  `invalidate()` (the 401-retry-once entry) does NOT clear the dead mark; a
+  re-spawn on a dead credential no-ops (the loop checks the flag first). The
+  unit = per refresh ROUND (one `refresh_cache()` final error — a round that
+  pairs a rejected refresh with a rejected fallback exchange counts ONCE; not
+  per token-endpoint request). Non-credential failures (transport, 5xx, 429 —
+  the fb82b866 revocation-window class) RESET the count; any successful mint
+  clears the mark (the counterexample — the only thing that does).
+  Observability: `is_dead()` / `auth_failure_count()`. The 54-hour /
+  75,630-rejection specimen class becomes at most 3 rejections inside ~15 s.
+  `AccountTokenProvider` is untouched (it composes via the per-audience slots,
+  each a `ServiceAccountTokenProvider`).
+- **`PepError::TokenExchangeFailed { status, detail }`** (NEW, additive). The
+  RFC 8693 exchange path's non-2xx answer carries the status STRUCTURED, as the
+  refresh grant's `TokenRefreshFailed` always did; `detail` keeps the 0.5.19
+  redaction (`redact_error_body`). `retryable()` = false (terminal — as the
+  `BadRequest` it replaces was). **`status_code()` renders 400 — preserved
+  byte-for-byte**: the exchange path rendered `BadRequest` → 400 through
+  0.5.25, and the publish word holds existing status-code mappings untouched
+  (the as-built branch would have fallen to the default arm = 500; the IdP's
+  status rides the field, not the rendering). Pinned by
+  `test_f3_error_status_codes`.
+- **`PepError::CredentialDead { audience, failures, detail }`** (NEW, additive;
+  pre-approved ADD463). `retryable()` = false; `status_code()` renders 500 via
+  the default arm (a NEW variant — no existing mapping touched). The named
+  error IS the loud failure; a silent swallow would be the defect.
+- **`PepError::is_credential_rejected()`** (NEW): true for 400/401/403 on
+  `TokenRefreshFailed` | `TokenExchangeFailed` only — the IdP ANSWERED a mint
+  path and rejected the token. Transport/5xx/429 are never credential evidence.
+- Consumer wire: trustee never calls `status_code()` nor matches pep's variants
+  (verified in xagent.rs, #698); caret `"0.5"` adopts by bump. The 0.23.22
+  401-cure covered the per-request retry-once; this background loop ran under
+  it — F3 is the second half.
+- Proof ships (`tests/refresher_circuit_breaker.rs`, 4 tests): a gone-credential
+  loop terminates at exactly N = 3 token-endpoint hits with the dead mark, the
+  named failure, zero post-trip IdP traffic, re-spawn no-op and
+  invalidate-no-revive; the live-token retry-once path is untouched; 5xx
+  weather never trips; the classifier matrix. Baseline 247 → 252 (247 + 4 + the
+  status-code pin).
+- Record gaps closed here (the handover shipped code only): this CHANGELOG
+  entry (the ruling was recorded nowhere), Cargo.toml, README lineage + usage,
+  the doc version stamps (0.5.26 → 0.5.27 — the train moved), rustfmt on the
+  new test file, the mock's POST-body drain (the checklist's flake class), the
+  "per round, not per request" doc words (Ravand's 1c635fe2 offer), and the
+  `status_code()` arm (his parity offer — the PRESERVING form is the one the
+  publish word's "untouched" calls for; the `from_u16` pass-through would have
+  altered the mapping for non-400 statuses).
+- NOT in scope (carried): the re-mint datum (parked, trigger-gated); the
+  `tests/pdt_roles.rs` test-shape; the type-key hygiene flag.
+
 ## 0.5.25 — 2026-12-01
 
 **Ruling: patch-class** (pin `pep = "0.5"` unchanged). Owner word, direct

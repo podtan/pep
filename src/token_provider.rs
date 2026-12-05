@@ -242,7 +242,7 @@ pub struct ServiceAccountTokenProvider {
     /// the refresh horizon (fleet herd desync; see
     /// [`Self::REFRESH_JITTER_SECS`]).
     refresh_jitter_secs: u64,
-    /// F3 circuit breaker (0.5.26, CPO ADD461): consecutive credential-
+    /// F3 circuit breaker (0.5.27, CPO ADD461): consecutive credential-
     /// rejection failures on the mint paths (the IdP ANSWERED and rejected —
     /// `PepError::is_credential_rejected`). Reset by ANY successful mint and
     /// by non-credential failures (transport/5xx are IdP weather, not
@@ -640,7 +640,7 @@ impl ServiceAccountTokenProvider {
     /// `get_token()` still fails LOUD if the cache empties and the IdP stays
     /// down (fail-closed; never a lying empty/success).
     ///
-    /// F3 CIRCUIT BREAKER (0.5.26, CPO ADD461 — the 54-hour darkness root
+    /// F3 CIRCUIT BREAKER (0.5.27, CPO ADD461 — the 54-hour darkness root
     /// cause): the 5-s retry is no longer forever. A round that ends in the
     /// IdP REJECTING the credential (400/401/403 on the refresh grant or the
     /// fallback exchange — `PepError::is_credential_rejected`) increments a
@@ -813,7 +813,9 @@ impl TokenProvider for ServiceAccountTokenProvider {
     /// breaker has killed stays dead for this provider instance — the
     /// retry-once path must get the fast named failure, not a fresh
     /// round of IdP hammering per request. (The mark is terminal by
-    /// design: remediation is a re-mint + a new provider instance.)
+    /// design — a successful mint racing the trip is the counterexample and
+    /// clears it; otherwise remediation is a re-mint + a new provider
+    /// instance.)
     async fn invalidate(&self) {
         let mut cache = self.cache.write().await;
         if cache.take().is_some() {

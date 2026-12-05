@@ -58,7 +58,7 @@ pep = { version = "0.5", features = ["oidc", "axum", "config", "rfc9728"] }
 behavioral hardening ship as patch releases (0.5.x) and pinned consumers adopt
 them with a plain `cargo update` — no code changes, no coordinated cutover.
 Additive API surface has been ruled patch-class when it does not break existing
-call sites (see CHANGELOG rulings for 0.5.8 through 0.5.25). `PepError` is
+call sites (see CHANGELOG rulings for 0.5.8 through 0.5.27). `PepError` is
 `#[non_exhaustive]`: never exhaustive-match on it. Breaking changes, if ever
 needed, bump the minor line (0.6) — never inside 0.5.x.
 
@@ -209,6 +209,35 @@ provider.spawn_proactive_refresh("pdt-api");    // one refresher per audience; s
 Invalidating or renewing one audience never touches a sibling's cache, mint
 gate, refresh token or refresher (client-side). Clones share the slot map —
 one provider, one cache, per account.
+
+#### The refresher circuit breaker (0.5.27, feature `token-provider`)
+
+The proactive refresher is no longer a forever loop. A credential the IdP
+keeps REJECTING (400/401/403 on the refresh grant or the fallback exchange —
+a revoked/deleted service token, an expired session) is counted per refresh
+round; at `ServiceAccountTokenProvider::DEAD_CREDENTIAL_THRESHOLD` (3)
+consecutive rounds the credential is marked dead, the refresher stops, and
+every `get_token()` fails loud with the NAMED `PepError::CredentialDead` —
+no further IdP round-trips:
+
+```rust
+match provider.get_token().await {
+    Err(PepError::CredentialDead { audience, failures, .. }) => {
+        // The IdP rejected the credential on every mint attempt; the refresher stopped.
+        // Remediation: re-mint/rebind the credential and REBUILD the provider —
+        // invalidate() does not revive it; re-spawning the refresher is a no-op.
+    }
+    other => { /* ... */ }
+}
+if provider.is_dead() { /* fail your health check loud */ }
+```
+
+IdP weather (transport errors, 5xx, 429 — the revocation-window class) never
+counts: it resets the counter, so a healthy credential cannot be killed by an
+IdP outage. Any successful mint clears the mark. The 401 retry-once path
+composes: `invalidate()` drops the cache, and the next `get_token()` on a dead
+credential fails fast instead of re-hammering. Each audience slot of an
+`AccountTokenProvider` carries its own breaker.
 
 ### Axum Integration
 

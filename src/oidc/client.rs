@@ -380,7 +380,7 @@ impl OidcClient {
         if !resp.status().is_success() {
             let status = resp.status().as_u16();
             let body = resp.text().await.unwrap_or_default();
-            // 0.5.26 (F3 circuit breaker): the exchange path now carries the
+            // 0.5.27 (F3 circuit breaker): the exchange path now carries the
             // status STRUCTURED (the refresh grant always did). The old
             // string-folded BadRequest made a 4xx credential rejection
             // indistinguishable from a 5xx IdP degradation at the consumer —

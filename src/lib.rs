@@ -166,6 +166,36 @@ mod tests {
     }
 
     #[cfg(feature = "oidc-resource-server")]
+    #[test]
+    fn test_f3_error_status_codes() {
+        // 0.5.27 (F3): the exchange path rendered 400 as `BadRequest` through
+        // 0.5.25 — the new structured variant preserves that mapping (the
+        // publish word holds existing status-code mappings untouched);
+        // CredentialDead is new and renders 500 via the default arm.
+        let exchange = PepError::TokenExchangeFailed {
+            status: 400,
+            detail: "REDACTED".to_string(),
+        };
+        assert_eq!(exchange.status_code(), http::StatusCode::BAD_REQUEST);
+        let weather = PepError::TokenExchangeFailed {
+            status: 503,
+            detail: "REDACTED".to_string(),
+        };
+        assert_eq!(weather.status_code(), http::StatusCode::BAD_REQUEST);
+        let dead = PepError::CredentialDead {
+            audience: "pdt-api".to_string(),
+            failures: 3,
+            detail: "gone".to_string(),
+        };
+        assert_eq!(dead.status_code(), http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(exchange.is_credential_rejected());
+        assert!(!weather.is_credential_rejected());
+        assert!(!dead.is_credential_rejected());
+        assert!(!exchange.retryable());
+        assert!(!dead.retryable());
+    }
+
+    #[cfg(feature = "oidc-resource-server")]
     #[tokio::test]
     async fn test_resource_server_creation() {
         let _client = crate::oidc_resource_server::ResourceServerClient::new();

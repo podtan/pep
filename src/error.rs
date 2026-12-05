@@ -38,7 +38,7 @@ pub enum PepError {
     TokenRefreshFailed { status: u16, detail: String },
 
     /// The RFC 8693 token-exchange endpoint answered with a non-success
-    /// status (0.5.26, F3 circuit breaker). The refresh grant already had a
+    /// status (0.5.27, F3 circuit breaker). The refresh grant already had a
     /// status-carrying variant; the exchange path folded the status into a
     /// string, which made "the IdP REJECTED the credential" (4xx — counts
     /// toward the breaker) indistinguishable from "the IdP is degraded"
@@ -47,17 +47,20 @@ pub enum PepError {
     #[error("Token exchange failed: {status} {detail}")]
     TokenExchangeFailed { status: u16, detail: String },
 
-    /// The credential is DEAD (0.5.26, F3 circuit breaker): the IdP rejected
+    /// The credential is DEAD (0.5.27, F3 circuit breaker): the IdP rejected
     /// it [`crate::token_provider::ServiceAccountTokenProvider::DEAD_CREDENTIAL_THRESHOLD`]
-    /// consecutive times on the mint paths (revoked/deleted PAT, expired
-    /// session — the SessionExpired / "grace window has passed" class). The
-    /// proactive refresher has STOPPED (never a 5-s loop forever — the 54-h
-    /// / 75,630-rejection specimen, CPO ADD461 F3); every `get_token()` on
-    /// this provider instance fails LOUD with this error WITHOUT another
-    /// IdP round-trip. Terminal for this provider instance by design: the
-    /// credential bytes live in the provider config, so remediation is a
-    /// re-mint + a new provider (process restart / loader rebuild), not a
-    /// silent retry.
+    /// consecutive refresh ROUNDS on the mint paths (revoked/deleted PAT,
+    /// expired session — the SessionExpired / "grace window has passed"
+    /// class). The count is per ROUND, not per request: one refresh round
+    /// that pairs a rejected refresh with a rejected fallback exchange counts
+    /// ONCE. The proactive refresher has STOPPED (never a 5-s loop forever —
+    /// the 54-h / 75,630-rejection specimen, CPO ADD461 F3); every
+    /// `get_token()` on this provider instance fails LOUD with this error
+    /// WITHOUT another IdP round-trip. Terminal for this provider instance by
+    /// design — absent a successful mint racing the trip, which is the
+    /// counterexample and clears the mark: the credential bytes live in the
+    /// provider config, so remediation is a re-mint + a new provider (process
+    /// restart / loader rebuild), not a silent retry.
     #[error("credential dead (audience {audience}): the IdP rejected it {failures} consecutive times ({detail}) — the proactive refresher stopped; remint/rebind the credential and rebuild the provider")]
     CredentialDead {
         audience: String,
@@ -106,7 +109,7 @@ impl PepError {
 
     /// True when this error is the IdP ANSWERING a mint path (refresh grant
     /// or RFC 8693 exchange) with a REJECTION of the presented credential —
-    /// 400/401/403 from the token endpoint (0.5.26, F3 circuit breaker).
+    /// 400/401/403 from the token endpoint (0.5.27, F3 circuit breaker).
     /// This is credential evidence: the IdP saw the token and said gone.
     /// Deliberately NOT credential evidence: transport errors (the request
     /// never reached a handler) and 5xx (the IdP is degraded — the
@@ -132,6 +135,12 @@ impl PepError {
         use http::StatusCode;
         match self {
             PepError::BadRequest(_) => StatusCode::BAD_REQUEST,
+            // 0.5.27 (F3): the RFC 8693 exchange path rendered 400 as
+            // `BadRequest` through 0.5.25 — preserved byte-for-byte (the
+            // publish word holds existing status-code mappings untouched);
+            // the IdP's status rides the structured `status` field, not the
+            // rendering. `CredentialDead` is NEW and falls to the default arm.
+            PepError::TokenExchangeFailed { .. } => StatusCode::BAD_REQUEST,
             PepError::AuthenticationRequired => StatusCode::UNAUTHORIZED,
             PepError::AuthorizationFailed(_) => StatusCode::FORBIDDEN,
             PepError::JwtValidation(_) => StatusCode::UNAUTHORIZED,

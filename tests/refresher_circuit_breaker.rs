@@ -1,4 +1,4 @@
-//! F3 circuit-breaker wire tests (pep 0.5.26, CPO ADD461 — the 54-hour
+//! F3 circuit-breaker wire tests (pep 0.5.27, CPO ADD461 — the 54-hour
 //! darkness root cause).
 //!
 //! THE SPECIMEN: paydar's LEG-4 retire deleted the CPO identity's PATs; the
@@ -51,7 +51,9 @@ struct MockIdp {
 /// `status_line` + `body` on EVERY hit; `token_hits` counts token-endpoint
 /// requests (the hammering meter).
 async fn spawn_idp(status_line: &str, body: &str) -> MockIdp {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
     let addr = listener.local_addr().expect("addr");
     let iss = format!("http://{addr}");
     let token_hits = Arc::new(AtomicUsize::new(0));
@@ -76,18 +78,36 @@ async fn spawn_idp(status_line: &str, body: &str) -> MockIdp {
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};
                 let mut buf = Vec::with_capacity(1024);
                 let mut chunk = [0u8; 1024];
-                loop {
+                // Read the head, then drain the POST body by content-length
+                // (cap 64 KiB): a server that answers before the body is
+                // consumed can reset the connection under the client — the
+                // mock flake class.
+                let head_end = loop {
                     let n = match stream.read(&mut chunk).await {
                         Ok(0) | Err(_) => return,
                         Ok(n) => n,
                     };
                     buf.extend_from_slice(&chunk[..n]);
-                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                        break;
+                    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i + 4;
                     }
                     if buf.len() > 16_384 {
                         return;
                     }
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+                let content_length = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0)
+                    .min(64 * 1024);
+                while buf.len() < head_end + content_length {
+                    let n = match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&chunk[..n]);
                 }
                 let req = String::from_utf8_lossy(&buf);
                 let path = req.split_whitespace().nth(1).unwrap_or("/");
@@ -105,7 +125,8 @@ async fn spawn_idp(status_line: &str, body: &str) -> MockIdp {
                     state.2.fetch_add(1, Ordering::SeqCst);
                     state.1.clone()
                 } else {
-                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
                 };
                 let _ = stream.write_all(resp.as_bytes()).await;
                 let _ = stream.shutdown().await;
@@ -168,9 +189,14 @@ async fn gone_credential_stops_the_loop_within_threshold_and_marks_dead() {
 
     // The session surface: get_token fails LOUD and NAMED, with ZERO further
     // IdP round-trips.
-    let err = provider.get_token().await.expect_err("dead credential must fail loud");
+    let err = provider
+        .get_token()
+        .await
+        .expect_err("dead credential must fail loud");
     match &err {
-        PepError::CredentialDead { audience, failures, .. } => {
+        PepError::CredentialDead {
+            audience, failures, ..
+        } => {
             assert_eq!(audience, "pdt-api");
             assert!(*failures >= threshold as u32);
         }
@@ -194,7 +220,10 @@ async fn gone_credential_stops_the_loop_within_threshold_and_marks_dead() {
 
     // invalidate() (the 401-retry-once entry) does NOT clear the dead mark.
     provider.invalidate().await;
-    assert!(provider.is_dead(), "invalidate must not revive a dead credential");
+    assert!(
+        provider.is_dead(),
+        "invalidate must not revive a dead credential"
+    );
     assert!(matches!(
         provider.get_token().await,
         Err(PepError::CredentialDead { .. })
@@ -218,7 +247,10 @@ async fn live_token_retry_once_path_is_untouched() {
     assert!(!t1.is_empty());
     // The 401-retry-once pattern: invalidate, then re-request.
     provider.invalidate().await;
-    let t2 = provider.get_token().await.expect("re-mint after invalidate");
+    let t2 = provider
+        .get_token()
+        .await
+        .expect("re-mint after invalidate");
     assert!(!t2.is_empty());
 
     assert!(!provider.is_dead());
@@ -279,14 +311,44 @@ async fn idp_5xx_weather_never_trips_the_breaker() {
 #[test]
 fn classifier_matches_the_dispatch_signature_class() {
     use pep::error::PepError as E;
-    assert!(E::TokenExchangeFailed { status: 400, detail: GONE_BODY.into() }.is_credential_rejected());
-    assert!(E::TokenExchangeFailed { status: 401, detail: "x".into() }.is_credential_rejected());
-    assert!(E::TokenExchangeFailed { status: 403, detail: "x".into() }.is_credential_rejected());
-    assert!(!E::TokenExchangeFailed { status: 500, detail: "x".into() }.is_credential_rejected());
-    assert!(!E::TokenExchangeFailed { status: 503, detail: "x".into() }.is_credential_rejected());
-    assert!(E::TokenRefreshFailed { status: 400, detail: "x".into() }.is_credential_rejected());
-    assert!(!E::TokenRefreshFailed { status: 502, detail: "x".into() }.is_credential_rejected());
-    assert!(!E::BadRequest("Token exchange request failed: connection refused".into())
-        .is_credential_rejected());
+    assert!(E::TokenExchangeFailed {
+        status: 400,
+        detail: GONE_BODY.into()
+    }
+    .is_credential_rejected());
+    assert!(E::TokenExchangeFailed {
+        status: 401,
+        detail: "x".into()
+    }
+    .is_credential_rejected());
+    assert!(E::TokenExchangeFailed {
+        status: 403,
+        detail: "x".into()
+    }
+    .is_credential_rejected());
+    assert!(!E::TokenExchangeFailed {
+        status: 500,
+        detail: "x".into()
+    }
+    .is_credential_rejected());
+    assert!(!E::TokenExchangeFailed {
+        status: 503,
+        detail: "x".into()
+    }
+    .is_credential_rejected());
+    assert!(E::TokenRefreshFailed {
+        status: 400,
+        detail: "x".into()
+    }
+    .is_credential_rejected());
+    assert!(!E::TokenRefreshFailed {
+        status: 502,
+        detail: "x".into()
+    }
+    .is_credential_rejected());
+    assert!(
+        !E::BadRequest("Token exchange request failed: connection refused".into())
+            .is_credential_rejected()
+    );
     assert!(!E::OidcDiscovery("timeout".into()).is_credential_rejected());
 }
