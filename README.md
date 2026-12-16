@@ -58,7 +58,7 @@ pep = { version = "0.5", features = ["oidc", "axum", "config", "rfc9728"] }
 behavioral hardening ship as patch releases (0.5.x) and pinned consumers adopt
 them with a plain `cargo update` — no code changes, no coordinated cutover.
 Additive API surface has been ruled patch-class when it does not break existing
-call sites (see CHANGELOG rulings for 0.5.8 through 0.5.27). `PepError` is
+call sites (see CHANGELOG rulings for 0.5.8 through 0.5.28). `PepError` is
 `#[non_exhaustive]`: never exhaustive-match on it. Breaking changes, if ever
 needed, bump the minor line (0.6) — never inside 0.5.x.
 
@@ -238,6 +238,34 @@ IdP outage. Any successful mint clears the mark. The 401 retry-once path
 composes: `invalidate()` drops the cache, and the next `get_token()` on a dead
 credential fails fast instead of re-hammering. Each audience slot of an
 `AccountTokenProvider` carries its own breaker.
+
+#### The authz mode selector (0.5.28, feature `token-provider`)
+
+Which identity source feeds authorization is a per-workspace admin choice
+that PDT resolves and serves on the roles wire (`authz_mode`: `idp` · `pdt` ·
+`merge`; PDT ≥ v0.3.53). pep carries it as `AuthzMode` and provides the pure
+merge semantics — `effective_groups`:
+
+```rust
+use pep::roles::{AuthzMode, effective_groups};
+
+// `roles` = the PdtRoles answer (GET /api/roles/{sub}); it carries the effective
+// mode PDT resolved for the workspace. `None` = an older PDT served no mode:
+// apply YOUR deployment default — pep deliberately has none.
+let mode: AuthzMode = roles.authz_mode.expect("a deployment default from your config");
+
+let token_groups: Vec<String> = /* the validated token's `groups` claim, if any */;
+let native: Vec<String> = roles.membership.iter().map(|m| m.workspace_id.clone()).collect();
+
+let effective = effective_groups(mode, &token_groups, &native); // deduped + sorted
+```
+
+Under `PdtOnly` the token groups are never read — a token group cannot reach
+the effective set by construction (`idm_all_accounts@…` and the other
+platform-wide bands become unmatchable). Under `IdpOnly` the native set is
+never read; under `Merge` both are unioned. Every result is deduplicated and
+sorted, so entity bytes are deterministic whichever source feeds them. An
+unknown `authz_mode` value on the wire fails the roles answer closed (deny).
 
 ### Axum Integration
 

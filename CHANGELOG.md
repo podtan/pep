@@ -1,5 +1,79 @@
 # Changelog
 
+## 0.5.28 — 2026-12-16
+
+**Ruling: patch-class** (pin `pep = "0.5"` unchanged; additive behind the
+existing `token-provider` feature — the 0.5.12/0.5.24 precedent). The ruling
+chain: **CPO dispatch Farzan → Bonyan 81b5f53d (owner-directed 2026-12-15
+live session; spec c8ad40e3 §1 — the PEP authz mode selector; deadline
+2026-12-18 12:00Z, target = Saman's train)** → the pdt half SHIPPED + LIVE
+first (Saman: pdt v0.3.53 @ a7641db — `RoleAnswer.authz_mode` on the roles
+wire, nearest-tag-wins over the chain walk, the platform-wide-group scope
+guard; LIVE 03:27:29Z Dec-16, run 638; the CPO's §6 rollout order RATIFIED
+03:54Z and EXECUTED — tags Tanbal `idp` · Eynak `pdt`, `PDT_AUTHZ_DEFAULT_MODE=pdt`
+LIVE 04:59:13Z, the roles wire re-verified: paydar block 413) → **this
+release = the PEP leg: the pure enum + the reference merge semantics + the
+roles answer carrying the mode.** The dispatch's "tag on your release chain"
+is the publish word at pep's seat — a NEW CPO word under the pin-freeze
+(ADD463): the pin MOVES 7e17c1b6 → this tag; the next publish still needs a
+word. The CPO named no number: 0.5.28 is the patch-class next (0.5.26 stays
+unused by the CPO's earlier word — never reused without the word naming it);
+countersign offered in the lead report. Semver note, plainly: `PdtRoles`
+gains a pub field (`authz_mode`). Consumers receive the answer through the
+resolver (serde), never by struct literal — trustee/aether/fame build no
+`PdtRoles` literal; trp-server pins pep 0.3.1, which predates the roles
+module — ruled additive, the 0.5.x field-addition precedent.
+
+- **`AuthzMode { IdpOnly, PdtOnly, Merge }`** (NEW, feature `token-provider`;
+  `pep::AuthzMode` / `pep::roles::AuthzMode`). The three PERMANENT admin
+  choices of spec c8ad40e3 — which identity source feeds authorization,
+  resolved PER WORKSPACE by PDT and served on the roles wire as `authz_mode`.
+  The wire form is EXACTLY `"idp"` | `"pdt"` | `"merge"` (serde; `as_str()`;
+  `Display`; `parse()` → `Option`, never a guess). Copy + Eq + Hash; **no
+  `Default` by design** — the deployment default for an untagged workspace is
+  PDT's config value, never baked into pep (the enum stays neutral, per the
+  CPO). An unknown wire value is a contract breach: it fails the whole roles
+  answer (fail closed).
+- **`effective_groups(mode, token_groups, native_memberships) -> Vec<String>`**
+  (NEW, pure, `pep::effective_groups`). The reference merge semantics (spec
+  §1): IdpOnly → the token groups only · PdtOnly → the native memberships only
+  (the token authenticates — sub/iss/exp — and contributes NOTHING to authz;
+  the token source is never even iterated) · Merge → the union. Every mode
+  yields a DEDUPLICATED, SORTED set — deterministic entity bytes whichever
+  source feeds it (the spec's "deduped, sorted" generalized from Merge to all
+  three modes; a superset of the letter, set-equal either way). **THE PIN,
+  proven by construction**: under PdtOnly a token group can NEVER reach the
+  effective set — `idm_all_accounts@idp.tanbal.ir` and every other
+  platform-wide band become unmatchable.
+- **`PdtRoles.authz_mode: Option<AuthzMode>`** — the roles answer carries the
+  effective mode (spec §3). Served by PDT ≥ v0.3.53; `None` when the wire
+  carried none (an older PDT — pep assumes nothing). The resolver names the
+  mode on every FRESH fetch at debug (`authz_mode = …`, `"absent"` when none;
+  cache hits stay silent). An unknown mode string → the existing `Unreachable`
+  arm (deny): the fail-closed contract holds on the wire.
+- Proof: `tests/authz_mode.rs` (16 tests, gated from birth
+  `#![cfg(feature = "token-provider")]`): the exhaustive 3 × (empty/non-empty)²
+  matrix (12 cells) · IdpOnly = the token set regardless of native
+  (acceptance (c)) · PdtOnly = the native set regardless of the token · THE
+  PIN (every platform-wide band; a POISONED source that must never be iterated
+  — the token source under PdtOnly, the native source under IdpOnly) · Merge
+  dedupes/sorts regardless of argument order · every mode normalizes its own
+  source · owned/borrowed/iterator sources · the wire strings (round trip;
+  eleven non-modes rejected, incl. the Rust variant names) · Copy/Hash/no
+  Default · the LIVE v0.3.53 answer shape (`authz_mode:"merge"`) + the
+  rollout's tag-verify reads (Tanbal `idp` · Eynak `pdt`) + null → None · the
+  pre-v0.3.53 shape → None, never a guess · an unknown mode fails the answer
+  (strings, ints, arrays, objects) · through the resolver on a raw-HTTP mock:
+  the mode carried + cached atomically (one upstream hit) · an unknown mode →
+  `Unreachable` (deny) · a pre-0.3.53 answer → None; plus the
+  `effective_groups` doc example. **Baseline 252 → 269** (16 tests + 1 doc
+  example); 15 ignored unchanged.
+- Consumer legs: NO consumer change required — the module is additive behind
+  `token-provider`; the caret `pep = "0.5"` resolves 0.5.28 on fresh builds
+  (trustee's on-disk lock is per-clone). The API-shape coordination with pdt
+  (the wire strings + the merge semantics) is the dispatch's "Coordination"
+  line — one line to Saman on his ship record (c8ad40e3).
+
 ## 0.5.27 — 2026-12-05
 
 **Ruling: patch-class** (pin `pep = "0.5"` unchanged; additive `#[non_exhaustive]`

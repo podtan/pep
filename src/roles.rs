@@ -22,6 +22,11 @@
 //! - **TTL-honest**: the answer carries no time-of-check data; freshness
 //!   is this crate's short-TTL cache (default 30s), keyed by `sub` so the
 //!   whole answer caches atomically.
+//! - **The effective authz mode rides the answer** (0.5.28, spec c8ad40e3):
+//!   PDT ≥ v0.3.53 serves `authz_mode` (`idp|pdt|merge`, resolved per
+//!   workspace); this crate parses it into [`AuthzMode`] and never assumes
+//!   a mode the wire did not state. [`effective_groups`] is the pure
+//!   reference merge semantics a consumer applies to the two sources.
 //!
 //! The input is the validated token's `sub` string alone. Nothing in this
 //! module reads a `groups` claim — the contract is "a service-account token
@@ -57,7 +62,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 use tracing;
 
@@ -76,6 +81,12 @@ pub struct WorkspaceMembership {
 /// The full PDT roles answer for one `sub`: global role (if any) plus
 /// workspace memberships. Least-privilege defaults (empty membership, no
 /// global role) mean "authorize nothing" — that is data, not an error.
+///
+/// `authz_mode` is the EFFECTIVE authz mode PDT resolved for this answer
+/// (0.5.28, spec c8ad40e3 §3 — served by PDT ≥ v0.3.53). `None` means the
+/// wire carried none (an older PDT): this crate never assumes a mode — the
+/// deployment default is PDT's config value (spec §2). An UNKNOWN value
+/// fails the whole answer (fail closed — see [`PdtRolesClient`]).
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct PdtRoles {
     pub sub: String,
@@ -83,15 +94,25 @@ pub struct PdtRoles {
     pub global_role: Option<String>,
     #[serde(default)]
     pub membership: Vec<WorkspaceMembership>,
+    /// The effective [`AuthzMode`] this answer was resolved under, as PDT
+    /// served it; `None` when the wire carried no mode.
+    #[serde(default)]
+    pub authz_mode: Option<AuthzMode>,
 }
 
 impl PdtRoles {
-    /// Least-privilege empty answer: no global role, no memberships.
+    /// Least-privilege empty answer: no global role, no memberships, no
+    /// mode.
     ///
     /// Used when PDT authoritatively answers "this principal has no roles"
     /// (200 with defaults, or a 404 from a non-conforming PDT — journaled).
     pub fn least_privilege(sub: impl Into<String>) -> Self {
-        Self { sub: sub.into(), global_role: None, membership: Vec::new() }
+        Self {
+            sub: sub.into(),
+            global_role: None,
+            membership: Vec::new(),
+            authz_mode: None,
+        }
     }
 
     /// True when the answer carries no authority at all (consumer will deny
@@ -99,6 +120,125 @@ impl PdtRoles {
     pub fn is_empty_authority(&self) -> bool {
         self.global_role.is_none() && self.membership.is_empty()
     }
+}
+
+// ---------------------------------------------------------------------------
+// Authz mode selector (0.5.28, spec c8ad40e3 §1) — the pure contract
+// ---------------------------------------------------------------------------
+
+/// Which identity source feeds authorization — a PERMANENT admin choice,
+/// resolved PER WORKSPACE by PDT and served on the roles wire as
+/// `authz_mode` (spec c8ad40e3 §2–3; PDT ≥ v0.3.53).
+///
+/// - [`AuthzMode::IdpOnly`] — the token's `groups` claim is the whole
+///   authorization input.
+/// - [`AuthzMode::PdtOnly`] — PDT-native memberships only. The token still
+///   AUTHENTICATES (`sub`/`iss`/`exp`); it contributes NOTHING to authz.
+/// - [`AuthzMode::Merge`] — both sources, unioned.
+///
+/// Pure data with NO default: the deployment default for an untagged
+/// workspace is PDT's config value, never baked into this crate. The wire
+/// form is exactly the three contract strings `"idp"` | `"pdt"` |
+/// `"merge"`; any other string fails to parse, and a roles answer naming
+/// an unknown mode fails CLOSED (the resolver's `Unreachable` arm).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AuthzMode {
+    #[serde(rename = "idp")]
+    IdpOnly,
+    #[serde(rename = "pdt")]
+    PdtOnly,
+    #[serde(rename = "merge")]
+    Merge,
+}
+
+impl AuthzMode {
+    /// The roles-wire contract string: `"idp"` | `"pdt"` | `"merge"`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            AuthzMode::IdpOnly => "idp",
+            AuthzMode::PdtOnly => "pdt",
+            AuthzMode::Merge => "merge",
+        }
+    }
+
+    /// Parse a roles-wire `authz_mode` string. `None` for anything but the
+    /// three contract strings (never a guess, never a default).
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "idp" => Some(AuthzMode::IdpOnly),
+            "pdt" => Some(AuthzMode::PdtOnly),
+            "merge" => Some(AuthzMode::Merge),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for AuthzMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The effective group set under `mode` — the reference merge semantics of
+/// spec c8ad40e3 §1. Pure and total:
+///
+/// - [`AuthzMode::IdpOnly`] → `token_groups` only.
+/// - [`AuthzMode::PdtOnly`] → `native_memberships` only; the token source
+///   is never read, so a token group can NEVER reach the result — the
+///   `idm_all_accounts@…` band and every other platform-wide group become
+///   unmatchable by construction.
+/// - [`AuthzMode::Merge`] → the union of both.
+///
+/// Every mode yields a DEDUPLICATED, SORTED set — deterministic entity
+/// bytes whichever source feeds it. Duplicates inside one source collapse;
+/// argument order never matters.
+///
+/// ```
+/// use pep::roles::{AuthzMode, effective_groups};
+///
+/// let token = ["plt-agents@idp.tanbal.ir", "ws-a-admins@idp.tanbal.ir"];
+/// let native = ["ws-a-admins", "ws-b"];
+///
+/// assert_eq!(
+///     effective_groups(AuthzMode::IdpOnly, token, native),
+///     ["plt-agents@idp.tanbal.ir", "ws-a-admins@idp.tanbal.ir"]
+/// );
+/// assert_eq!(effective_groups(AuthzMode::PdtOnly, token, native), ["ws-a-admins", "ws-b"]);
+/// assert_eq!(
+///     effective_groups(AuthzMode::Merge, token, native),
+///     ["plt-agents@idp.tanbal.ir", "ws-a-admins", "ws-a-admins@idp.tanbal.ir", "ws-b"]
+/// );
+/// ```
+pub fn effective_groups<I, J>(
+    mode: AuthzMode,
+    token_groups: I,
+    native_memberships: J,
+) -> Vec<String>
+where
+    I: IntoIterator,
+    I::Item: AsRef<str>,
+    J: IntoIterator,
+    J::Item: AsRef<str>,
+{
+    let (take_token, take_native) = match mode {
+        AuthzMode::IdpOnly => (true, false),
+        AuthzMode::PdtOnly => (false, true),
+        AuthzMode::Merge => (true, true),
+    };
+    let mut out: Vec<String> = Vec::new();
+    if take_token {
+        out.extend(token_groups.into_iter().map(|g| g.as_ref().to_string()));
+    }
+    if take_native {
+        out.extend(
+            native_memberships
+                .into_iter()
+                .map(|g| g.as_ref().to_string()),
+        );
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -297,11 +437,15 @@ impl PdtRolesClient {
             // authority (fail closed, loud).
             return Err(PdtRolesError::Unreachable {
                 detail: format!(
-                    "PDT answer sub mismatch: requested {sub}, answer carries {}",
-                    roles.sub
+                "PDT answer sub mismatch: requested {sub}, answer carries {}",
+                roles.sub
                 ),
             });
         }
+        // The effective mode rides the answer (the roles wire contract); name
+        // it on every FRESH fetch at debug (cache hits are silent).
+        let mode_wire = roles.authz_mode.map(AuthzMode::as_str).unwrap_or("absent");
+        tracing::debug!(sub, authz_mode = mode_wire, "pdt_roles: answer fetched");
         Ok(roles)
     }
 }

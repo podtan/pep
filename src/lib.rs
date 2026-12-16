@@ -134,9 +134,10 @@ pub use token_provider::{
     Attempt, with_token_retry,
 };
 
-// Re-export PDT roles resolver types
+// Re-export PDT roles resolver types (0.5.28: + the authz mode selector —
+// AuthzMode + effective_groups, spec c8ad40e3 §1)
 #[cfg(feature = "token-provider")]
-pub use roles::{PdtRoles, PdtRolesClient, PdtRolesError, WorkspaceMembership, DEFAULT_ROLES_TTL};
+pub use roles::{AuthzMode, PdtRoles, PdtRolesClient, PdtRolesError, WorkspaceMembership, DEFAULT_ROLES_TTL, effective_groups};
 
 // Re-export token store types
 #[cfg(feature = "token-provider")]
