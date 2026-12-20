@@ -72,6 +72,21 @@ pub fn build_principal_uid(claims: &JwtClaims) -> Result<EntityUid, CedarError> 
 
 /// Build a Cedar principal Entity from JwtClaims with attributes
 pub fn build_principal_entity(claims: &JwtClaims) -> Result<Entity, CedarError> {
+    build_principal_entity_with(claims, HashMap::new())
+}
+
+/// Build a Cedar principal Entity from JwtClaims PLUS service-resolved
+/// attributes (0.5.29 — the membership contract's caller side composes through
+/// here: `extra.insert(MEMBER_WORKSPACES_KEY.into(), member_workspaces_expr(&seats))`,
+/// both from [`super::fragments`]).
+///
+/// The claim-derived attributes are built exactly as [`build_principal_entity`]
+/// builds them; `extra` is applied AFTER, so an `extra` key wins a collision —
+/// a seat set the service resolves at read time outranks a stale claim.
+pub fn build_principal_entity_with(
+    claims: &JwtClaims,
+    extra: HashMap<String, RestrictedExpression>,
+) -> Result<Entity, CedarError> {
     let uid = build_principal_uid(claims)?;
     let mut attrs: HashMap<String, RestrictedExpression> = HashMap::new();
 
@@ -123,6 +138,8 @@ pub fn build_principal_entity(claims: &JwtClaims) -> Result<Entity, CedarError> 
             attrs.insert("groups".to_string(), RestrictedExpression::new_set(set_exprs));
         }
     }
+
+    attrs.extend(extra);
 
     let parents: HashSet<EntityUid> = HashSet::new();
     Entity::new(uid, attrs, parents)

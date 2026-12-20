@@ -58,7 +58,7 @@ pep = { version = "0.5", features = ["oidc", "axum", "config", "rfc9728"] }
 behavioral hardening ship as patch releases (0.5.x) and pinned consumers adopt
 them with a plain `cargo update` — no code changes, no coordinated cutover.
 Additive API surface has been ruled patch-class when it does not break existing
-call sites (see CHANGELOG rulings for 0.5.8 through 0.5.28). `PepError` is
+call sites (see CHANGELOG rulings for 0.5.8 through 0.5.29). `PepError` is
 `#[non_exhaustive]`: never exhaustive-match on it. Breaking changes, if ever
 needed, bump the minor line (0.6) — never inside 0.5.x.
 
@@ -266,6 +266,42 @@ platform-wide bands become unmatchable). Under `IdpOnly` the native set is
 never read; under `Merge` both are unioned. Every result is deduplicated and
 sorted, so entity bytes are deterministic whichever source feeds them. An
 unknown `authz_mode` value on the wire fails the roles answer closed (deny).
+
+#### The membership fragments (0.5.29, feature `cedar`)
+
+pep is the fleet's shared policy library: shared concepts live here ONCE, in
+their generic form — parameterized, zero internal names — and each service
+composes them from pep + its own private policy file, pinning the pep version
+(the CPO's policy-plane ruling, nghr `f4ad7e59`). The first fragment is the
+**membership contract** (the workspace-share law, ADD556): membership on a
+workspace carries View on that workspace's own contents.
+
+```rust
+use pep::cedar::fragments::{
+    membership_permit, member_workspaces_expr, MEMBER_WORKSPACES_ATTR, MEMBER_WORKSPACES_KEY,
+    WORKSPACE_ATTR, WORKSPACE_KEY,
+};
+use pep::cedar::{ResourceInfo, build_principal_entity_with};
+
+// 1. Your schema — the attribute lines INSIDE your own entity blocks:
+let schema = format!(
+    "entity User = {{\n    role?: String,\n    {MEMBER_WORKSPACES_ATTR},\n}};\n\
+     entity Asset = {{\n    visibility?: String,\n    {WORKSPACE_ATTR},\n}};\n\
+     action View, Edit appliesTo {{ principal: [User], resource: [Asset] }};"
+);
+// 2. Your policy file — the permit, your View action id as the one parameter:
+let permit = membership_permit("View")?; // pdt v0.3.58's text, byte-exact
+// 3. Your entities — the seat set YOU resolve at read time (never from claims):
+let mut extra = std::collections::HashMap::new();
+extra.insert(MEMBER_WORKSPACES_KEY.to_string(), member_workspaces_expr(&seats));
+let caller = build_principal_entity_with(&claims, extra)?;
+let asset = ResourceInfo::new("Asset", id).with_attribute(WORKSPACE_KEY, workspace);
+```
+
+View-only; exact per-workspace match (a member of W sees W's children, never
+across); inert when the resource is untagged, the caller has no seat set, or
+the set is empty — fail closed. The action id is validated: a non-Cedar
+identifier is refused, never rendered. Edit/Delete stay your own arms.
 
 ### Axum Integration
 

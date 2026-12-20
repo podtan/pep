@@ -43,6 +43,13 @@ pub struct CedarConfig {
     /// When set, policies are fetched from this URL at startup (and on reload).
     /// The endpoint must return a `PolicyStoreResponse` JSON body.
     /// Falls back to `embedded_policy` or `policy_path` if the fetch fails.
+    ///
+    /// FLAGGED FOR A REMOVAL DECISION at pep's next minor (the CPO's policy-plane
+    /// ruling on nghr `f4ad7e59`, response `adacd90d`, 2026-12-20): local shipped
+    /// policies are the only production enforcement path, this fetch path is
+    /// DORMANT in every consumer, and an unexercised path in the authz path is an
+    /// untested path. The behavior is UNCHANGED in 0.5.29 (no deprecation
+    /// attribute — that would change consumers' build output ahead of the ruling).
     #[serde(default, skip_serializing)]
     pub policy_store_url: Option<String>,
 

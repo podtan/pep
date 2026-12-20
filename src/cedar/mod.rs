@@ -9,6 +9,9 @@
 //! - **`PolicyStoreResponse`**: Wire format for the policy store API
 //! - **`SchemaLoader`**: Loads Cedar schemas from `.cedarschema` files
 //! - **Entity building**: Converts `JwtClaims` and resource metadata into Cedar entities
+//! - **fragments** (0.5.29): the fleet's SHARED generic policy fragments — the
+//!   membership contract (attribute lines + permit template), parameterized,
+//!   zero internal names; each service composes from pep + its private policy
 //!
 //! Cedar sits after PEP's JWT authentication layer:
 //!
@@ -44,12 +47,17 @@ pub mod authorizer;
 pub mod config;
 pub mod entity;
 pub mod error;
+pub mod fragments;
 pub mod policy_store;
 pub mod schema;
 
 pub use authorizer::CedarAuthorizer;
 pub use config::{CedarConfig, DefaultDecision};
-pub use entity::{ResourceInfo, build_principal_uid, build_principal_entity, build_action_uid};
+pub use entity::{ResourceInfo, build_principal_uid, build_principal_entity, build_principal_entity_with, build_action_uid};
 pub use error::CedarError;
+pub use fragments::{
+    MEMBER_WORKSPACES_ATTR, MEMBER_WORKSPACES_KEY, WORKSPACE_ATTR, WORKSPACE_KEY,
+    member_workspaces_expr, membership_permit, membership_schema,
+};
 pub use policy_store::{PolicyStoreClient, PolicyStoreResponse};
 pub use schema::{load_schema, parse_schema, validate_policies};

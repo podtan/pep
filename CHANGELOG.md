@@ -1,5 +1,68 @@
 # Changelog
 
+## 0.5.29 — 2026-12-20
+
+**Ruling: patch-class** (pin `pep = "0.5"` unchanged; additive behind the
+existing `cedar` feature — the 0.5.12/0.5.24 precedent). The ruling chain:
+**the owner's policy-plane ask (in-session 2026-12-20) → Saman's verified
+investigation, nghr f4ad7e59 (three diverged policy sets; the dormant
+policy-store capability) → the CPO RULING, response adacd90d (owner-reviewed
+live): (a) NO central policy plane — local shipped policies stay the only
+production enforcement path; (c) the pin law PARKED — no pep behavior change;
+(e) pep — the fleet's public shared library — carries the GENERIC fragments,
+parameterized, zero internal names → THE PUBLISH WORD: CPO work order
+5764e2d7 (owner-approved, HIGH, at pep's seat — form (τ): a dispatch naming a
+pep deliverable IS the word under the pin-freeze; no number named → the
+patch-class next) + the ADDENDUM 110c46c3: gate 2faa028a's pep leg (the
+visibility pairing, armed since 0.5.12's resolver) is SUBSUMED by this leg —
+the generic membership permit IS that leg; the gate closes on this tag + the
+first consumer's composition pin.** The pin MOVES b191b29 → this tag; the next
+publish still needs a word. Semver note, plainly: additive items only (a new
+`pep::cedar::fragments` module + one additive function + re-exports); no
+existing signature, variant, mapping or behavior changes —
+`build_principal_entity` delegates with an empty map. Gate tier: mock (ADD553
+— pep's suite is ONE tier; declared in the tag body and the ship record).
+
+- **`pep::cedar::fragments` — THE MEMBERSHIP CONTRACT** (NEW, feature `cedar`).
+  The generic form of the workspace-share law (ADD556; first built in pdt
+  v0.3.58's member arm — `policies/rbac.cedar:128–136` @ 3e1886f5), lifted
+  once so the fleet composes it from one source: **membership on a workspace
+  carries View on that workspace's own contents.** Parameterized, zero internal
+  names (no group names, no SPN forms, no hostnames — the public-crate law):
+  - `MEMBER_WORKSPACES_ATTR` (`member_workspaces?: Set<String>`, the caller's
+    seat set — resolved by the SERVICE at read time, never from token claims)
+    × `WORKSPACE_ATTR` (`workspace?: String`, the owning workspace the
+    resource's birth stamped): schema lines placed inside the service's OWN
+    entity blocks (pep hardcodes no entity types); `membership_schema(p, r,
+    view)` renders the standalone contract for a test tier and the CI drift guard.
+  - `membership_permit(view_action) -> CedarResult<String>`: pdt v0.3.58's
+    text byte-exact, the action id the ONE parameter — VALIDATED (a Cedar
+    identifier; a non-conforming id is REFUSED as `CedarError::PolicyParse`,
+    never rendered: a template is not an injection surface). View-only by
+    shape; exact per-workspace match (`contains`), never across; inert when
+    either attribute is absent or the set is empty (fail closed).
+  - `member_workspaces_expr(&[String])` (the Set expression; sorted + deduped
+    for deterministic entity bytes — the pdt as-built) and
+    `build_principal_entity_with(claims, extra)` (NEW, additive: the
+    claim-derived attributes as before, `extra` applied after — the seat set
+    rides the principal entity; the resource's workspace rides
+    `ResourceInfo::with_attribute(WORKSPACE_KEY, ws)`). `build_principal_entity`
+    is unchanged in behavior (it delegates with an empty map).
+  - The role-model primitives = `pep::roles` (0.5.12) — already in pep.
+- **FLAGGED, not acted:** `CedarConfig::policy_store_url` (the dormant fetch
+  path) carries a doc note — a REMOVAL DECISION at pep's next minor, per the
+  ruling. No `#[deprecated]` (a lint change would alter consumers' build output
+  ahead of the ruling). The behavior is unchanged.
+- **Proof** (tests/membership_fragments.rs ×7 + fragments unit tests ×3 + the
+  doc example): the rendered permit == pdt v0.3.58's text byte-exact (the
+  wire-fixture law, ADD553 (3)); the contract parses and the permit validates
+  against a service-shaped schema (composed AND standalone); the evaluation
+  matrix — a seat on W admits View on W's child · NEVER across · an untagged
+  resource / a seat-less caller / an empty set are inert · Edit denied (View-only);
+  the caller set deterministic (sorted + deduped); the plain builder sets no
+  seat set; a quote-bearing action id refused and the refusal's status_code
+  pinned (PolicyParse → 500). Baseline 269 → **280 passed / 0 failed / 15 ignored**.
+
 ## 0.5.28 — 2026-12-16
 
 **Ruling: patch-class** (pin `pep = "0.5"` unchanged; additive behind the
