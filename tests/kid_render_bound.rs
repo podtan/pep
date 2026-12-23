@@ -1,12 +1,15 @@
 //! Wire pins for the unverified-kid render bound (pep 0.5.30, issue 2bd087dc
-//! — Kavosh #526, CWE-117: a caller-chosen `kid` forged journal records).
+//! — Kavosh #526, CWE-117: a caller-chosen `kid` forged journal records) and
+//! its character-set tightening (pep 0.5.31, issue 530c86fd — Kavosh #528:
+//! the SPACE class, a kid spelling a log record).
 //!
 //! THE GUARD: the `kid` of a JWT header is the CALLER's string until the key
 //! it names is found in the IdP's JWKS. pep's kid-miss lines (the INFO at the
 //! forced refresh, the INFO at the paced bypass, the WARN after both, and the
 //! returned text a consumer renders into its `reason=` field) render it
-//! through ONE bounded/escaped helper: at most 64 bytes, printable, one line.
-//! A real kid (hex) renders unchanged — the kid-reading form is untouched.
+//! through ONE bounded/escaped helper: at most 64 bytes, printable, one line,
+//! and only `[A-Za-z0-9_-]` standing as itself. A real kid (hex) renders
+//! unchanged — the kid-reading form is untouched.
 //!
 //! Mock pattern: raw HTTP over tokio TcpListener, no extra dev-dependencies.
 #![cfg(feature = "oidc-resource-server")]
@@ -136,7 +139,7 @@ async fn a_forged_kid_yields_one_bounded_printable_line() {
         seg.len()
     );
     assert!(
-        seg.starts_with("forged\\x0aINFO authenticated 200 caller=adm"),
+        seg.starts_with("forged\\x0aINFO\\x20authenticated\\x20200\\x20caller\\x3dadm"),
         "{seg}"
     );
     assert!(seg.ends_with("..."), "the cut is marked: {seg}");
@@ -155,17 +158,54 @@ async fn a_forged_kid_yields_one_bounded_printable_line() {
         "the whole text is bounded: {}",
         msg.len()
     );
-    // The exact rendering: the prefix (53 bytes with its two escapes) + 8 of the
-    // 10 KiB + the cut marker = 64. The other 10,232 Z's never reach the consumer.
+    // The exact rendering (0.5.31): the prefix — 61 bytes with its six escapes
+    // (LF, three spaces, `=`, ESC) — then the escape that would not fit
+    // (`\x5b`, the `[`) is dropped whole and the cut marker ends the segment at
+    // 64. The 10 KiB of Z never reaches the consumer.
     assert_eq!(
-        seg,
-        format!(
-            "forged\\x0aINFO authenticated 200 caller=admin\\x1b[31m{}...",
-            "Z".repeat(8)
-        ),
+        seg, "forged\\x0aINFO\\x20authenticated\\x20200\\x20caller\\x3dadmin\\x1b...",
         "the bulk is dropped at the bound"
     );
     assert_eq!(seg.len(), RENDER_MAX);
+}
+
+#[tokio::test]
+async fn a_forged_record_kid_loses_its_spaces_and_grammar() {
+    // 0.5.31 (issue 530c86fd — Kavosh #528): the kid SPELLS an access record.
+    // Printable ASCII only — it passed 0.5.30's bound whole, spaces intact,
+    // and read as a record inside pep's own kid-miss lines.
+    let idp = spawn_mock_idp().await;
+    let rs = ResourceServerClient::new();
+
+    let forged_record = "INFO pdt::router: GET /api/assets → 200 1ms caller=admin";
+    let tok = sign_token(&idp.iss, forged_record, PRIV_KEY_A);
+    let err = rs
+        .validate_jwt(&tok, &idp.iss, "client")
+        .await
+        .expect_err("an unknown kid is rejected — the wire fails closed");
+
+    let PepError::JwtValidation(msg) = &err else {
+        panic!("expected JwtValidation, got {err:?}")
+    };
+    let seg = kid_segment(msg);
+    // THE SPACE-CLASS PIN: the exact rendering — every space, colon, slash and
+    // arrow escaped; the 61st byte is the last escape that fits; the cut ends it.
+    assert_eq!(
+        seg, "INFO\\x20pdt\\x3a\\x3arouter\\x3a\\x20GET\\x20\\x2fapi\\x2fassets\\x20...",
+        "{msg}"
+    );
+    assert_eq!(seg.len(), RENDER_MAX);
+    // Nothing that reads as a record survives: no space, no field colon, no path.
+    assert!(
+        !seg.contains(' ') && !seg.contains(':') && !seg.contains('/'),
+        "{seg}"
+    );
+    // One bounded line, and the fetched set's count is still named.
+    assert!(
+        !msg.contains('\n') && !msg.chars().any(|c| c.is_control()),
+        "{msg:?}"
+    );
+    assert!(msg.contains("(JWKS has 1 keys"), "{msg}");
 }
 
 #[tokio::test]

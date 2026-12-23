@@ -58,7 +58,7 @@ pep = { version = "0.5", features = ["oidc", "axum", "config", "rfc9728"] }
 behavioral hardening ship as patch releases (0.5.x) and pinned consumers adopt
 them with a plain `cargo update` — no code changes, no coordinated cutover.
 Additive API surface has been ruled patch-class when it does not break existing
-call sites (see CHANGELOG rulings for 0.5.8 through 0.5.30). `PepError` is
+call sites (see CHANGELOG rulings for 0.5.8 through 0.5.31). `PepError` is
 `#[non_exhaustive]`: never exhaustive-match on it. Breaking changes, if ever
 needed, bump the minor line (0.6) — never inside 0.5.x.
 
@@ -129,17 +129,20 @@ let client = ResourceServerClient::new()
 client.warm(&issuer_url).await?;    // discovery + JWKS into the caches validate reads
 ```
 
-#### The kid-miss lines are bounded (0.5.30)
+#### The kid-miss lines are bounded (0.5.30) and render only URL-safe characters (0.5.31)
 
 When a bearer's header `kid` is not in the fetched JWKS, pep logs the miss
 (an INFO at the storm-guarded refresh, an INFO at the paced bypass, a WARN
 after both) and returns `PepError::JwtValidation` whose text names the kid and
 the fetched set's key count. That `kid` is the CALLER's string until a key is
 found for it, so it is never rendered raw: one helper renders it as at most
-64 bytes of printable ASCII on one line (a real kid renders unchanged; control
-characters are escaped; a longer value is cut and ends in `...`). If your
+64 bytes on one line, with ONLY `[A-Za-z0-9_-]` standing as itself (a real kid
+renders unchanged; every other character — a space, `=`, `:`, a control
+character — is escaped, so a kid can never spell a log record of its own; a
+longer value is cut and ends in `...`). If your
 service surfaces pep's error text in its own access records, that text is
-bounded by construction — bound your own fields as well (issue 2bd087dc).
+bounded by construction — bound your own fields as well (issues 2bd087dc and
+530c86fd).
 
 ### OIDC Client (Web Authentication Flow)
 

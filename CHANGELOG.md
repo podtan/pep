@@ -1,5 +1,70 @@
 # Changelog
 
+## 0.5.31 — 2026-12-23
+
+**Ruling: patch-class** (pin `pep = "0.5"` unchanged; a character-set
+tightening of the 0.5.30 render helper inside the existing
+`oidc-resource-server` feature; the 0.5.21 behavior-change-under-ratified-
+direction and 0.5.25 output-is-not-a-contract precedents). The ruling chain:
+**Kavosh's finding #528 (PDT issue 530c86fd — the SPACE class: pep's two INFO
+and one WARN per kid-miss request carried the forged `kid` RAW, spaces and
+all, past 0.5.30's bound) → pep's side verified at its own pin and ASKED on
+the finding's thread (session #782) → rahnama's DRAFT RULING s265
+(RECOMMENDED GO: one match arm + the space-class pin; NO API change) → THE
+PUBLISH WORD: Farzan (CPO), RULING R, ADD572 — message fe57b105 at pep's seat,
+2026-12-23, the draft RATIFIED AS DRAFTED (form (τ) ×4; the number NAMED:
+0.5.31). The pin MOVES 30b6d27 → this tag; the next publish still needs a
+word.** Semver note, plainly: NO API change — no signature, variant, mapping
+or wire-behaviour change; the kid-miss classifier is unchanged; the
+validation outcome for an unknown kid is unchanged (fail closed); ONLY the
+rendered text of the kid-miss sites changes, and only for characters outside
+`[A-Za-z0-9_-]`. Consumer pin bumps ride each consumer's NEXT regular train
+(no cascade — the freeze governs pep's release behaviour; the publish word IS
+the release). Gate tier: mock (ADD553 — pep's suite is ONE tier; declared in
+the tag body and the ship record).
+
+- **THE CHARACTER-SET TIGHTENING OF THE KID RENDER** (feature
+  `oidc-resource-server`). The one 0.5.30 helper, `render_unverified_kid`,
+  takes ONE change — its pass-through arm: ONLY the URL-safe set
+  `[A-Za-z0-9_-]` stands as itself (a real kid — hex, or a hyphenated /
+  underscored key id — renders UNCHANGED, so the kid-reading form "the error
+  names the PRESENTED token's header kid" is untouched); every other
+  character goes through the existing escape branch (`\x20` for a space,
+  `\x3d` for `=`, `\x3a` for `:`, `\u{2192}`), and the 0.5.30 bound is
+  unchanged (≤ 64 bytes; the cut lands BEFORE an escape that would not fit;
+  the `...` marker). No new sanitiser surface: a SUBTRACTION from the
+  pass-through set, nothing added. (The word's draft named three sites by
+  their pre-0.5.30 line numbers; the as-built renders the unverified kid at
+  FOUR sites — the INFO at the storm-guarded forced refresh, the INFO at the
+  paced bypass, the WARN after both, and the returned text — ALL through the
+  ONE helper, so the one arm cures all four. The census was re-run first-hand
+  at the pin before building; the undercount is disclosed here, as in
+  0.5.30. Sites that render a kid the IdP SERVED, or a kid that MATCHED the
+  fetched set, are not attacker-chosen and are unchanged.)
+- **Why it matters, plainly**: 0.5.30 bounded the kid and escaped its control
+  characters — but let every PRINTABLE character through, so a space
+  survived, and a `kid` spelling a log line (`INFO … caller=admin`) still
+  read as a record inside pep's own kid-miss lines at every service that
+  logs them. A service's own journal rule cannot reach text it merely
+  relays; the cure for that half is the rendering at pep's own sites: with no
+  space, colon or separator standing as itself, a rendered kid can no longer
+  spell a record. The wire itself was never open: an unknown kid is rejected
+  fail-closed before; it is now.
+- **Proof** (tests/kid_render_bound.rs ×3 + `unverified_kid_render_tests` ×4
+  in the lib): THE SPACE-CLASS PIN at both levels — a kid spelling an access
+  record (printable ASCII; its spaces, `:` and `/` intact) renders to the
+  EXACT 64 bytes: every space, colon, slash and arrow escaped, the last
+  escape that fits kept, the cut marker at the bound; no space, colon or path
+  survives in the segment; the unit pin fixes the exact rendering of the
+  class (`\x20` · `\x3d` · `\x3a` · `\x2e` · `\x2f` · `\xb7` · `\u{2192}`) and
+  checks that every byte of every rendering is URL-safe, an escape, or the
+  cut marker. The 0.5.30 pins are re-pointed to the exact new rendering (the
+  forged-record specimen's segment: 61 bytes of escaped prefix + the cut; the
+  escape that would not fit is dropped whole, never split); a real kid (hex,
+  hyphenated, underscored) renders unchanged; an unknown-but-well-formed kid
+  is named verbatim; the known kid still validates (the lookup untouched).
+  Baseline 285 → **287 passed / 0 failed / 15 ignored**.
+
 ## 0.5.30 — 2026-12-23
 
 **Ruling: patch-class** (pin `pep = "0.5"` unchanged; a log/error rendering

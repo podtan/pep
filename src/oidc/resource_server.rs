@@ -239,25 +239,32 @@ pub const UNVERIFIED_KID_RENDER_MAX: usize = 64;
 /// Appended when a rendering was cut at [`UNVERIFIED_KID_RENDER_MAX`].
 const UNVERIFIED_KID_CUT_MARKER: &str = "...";
 
-/// Render the `kid` of a JWT header for a log line or an error text (0.5.30).
+/// Render the `kid` of a JWT header for a log line or an error text (0.5.30;
+/// the character set tightened in 0.5.31).
 ///
 /// Until the key it names has been FOUND in the IdP's JWKS, a `kid` is the
 /// caller's own string — any bytes may stand there. Rendered raw it lets an
 /// unauthenticated request forge records in every journal that carries pep's
 /// kid-miss lines, and reach a consumer's `reason=` field unbounded (the
 /// 2bd087dc class; the surface has existed since the 0.5.13 kid-miss lines).
-/// The rendering is bounded and single-line by construction: printable ASCII
-/// stands as itself (a real kid — hex — renders unchanged, so the kid-reading
-/// form is untouched); every other character is escaped (`\x09`, `\u{2028}`);
-/// a rendering that would pass [`UNVERIFIED_KID_RENDER_MAX`] is cut and ends
-/// in `...`. The output is always at most that many bytes, printable, one
-/// line. The 0.5.19 redaction discipline: a template is never an injection
-/// surface, and a caller-chosen value is never a log line.
+/// The rendering is bounded and single-line by construction: ONLY the
+/// URL-safe set `[A-Za-z0-9_-]` stands as itself (a real kid — hex — renders
+/// unchanged, so the kid-reading form is untouched); every other character
+/// is escaped (`\x20` for a space, `\x3d` for `=`, `\u{2192}`) — 0.5.30 let
+/// every printable ASCII character through, and a SPACE still spelled a
+/// forged record inside pep's own lines (the 530c86fd class); a rendering
+/// that would pass [`UNVERIFIED_KID_RENDER_MAX`] is cut and ends in `...`.
+/// The output is always at most that many bytes, printable, one line, and
+/// can never read as a record of its own. The 0.5.19 redaction discipline: a
+/// template is never an injection surface, and a caller-chosen value is never
+/// a log line.
 pub(crate) fn render_unverified_kid(kid: &str) -> String {
     let budget = UNVERIFIED_KID_RENDER_MAX - UNVERIFIED_KID_CUT_MARKER.len();
     let mut out = String::with_capacity(UNVERIFIED_KID_RENDER_MAX);
     for ch in kid.chars() {
-        let cut = if (' '..='~').contains(&ch) {
+        // The one pass-through arm (0.5.31): only the URL-safe set stands as
+        // itself. A space, `=`, `:` or `→` is a record's grammar — escaped.
+        let cut = if matches!(ch, 'A'..='Z' | 'a'..='z' | '0'..='9' | '_' | '-') {
             if out.len() + 1 > budget {
                 true
             } else {
@@ -1326,6 +1333,11 @@ mod unverified_kid_render_tests {
         // The kid-reading form: the error still names the PRESENTED kid verbatim.
         assert_eq!(render_unverified_kid("78c615b57c4b"), "78c615b57c4b");
         assert_eq!(render_unverified_kid("0c53399183b8"), "0c53399183b8");
+        assert_eq!(
+            render_unverified_kid("key-a_1"),
+            "key-a_1",
+            "the URL-safe punctuation of a real key id stands"
+        );
         assert_eq!(render_unverified_kid(""), "");
         let max = "k".repeat(UNVERIFIED_KID_RENDER_MAX - UNVERIFIED_KID_CUT_MARKER.len());
         assert_eq!(
@@ -1348,6 +1360,50 @@ mod unverified_kid_render_tests {
     }
 
     #[test]
+    fn the_space_class_printable_characters_outside_the_url_safe_set_are_escaped() {
+        // 0.5.31 (issue 530c86fd — Kavosh #528): a SPACE survived 0.5.30's
+        // printable-ASCII pass-through, so a kid spelling a log record still
+        // read as one inside pep's own lines. The exact rendering is pinned.
+        assert_eq!(render_unverified_kid("a b"), "a\\x20b");
+        assert_eq!(
+            render_unverified_kid("a=b:c.d/e"),
+            "a\\x3db\\x3ac\\x2ed\\x2fe"
+        );
+        assert_eq!(render_unverified_kid("·→"), "\\xb7\\u{2192}");
+        // A forged access record: no space, colon or slash survives to read as one.
+        let forged_record = "INFO pdt::router: GET /api/assets → 200 1ms caller=admin";
+        let out = render_unverified_kid(forged_record);
+        assert_eq!(
+            out,
+            "INFO\\x20pdt\\x3a\\x3arouter\\x3a\\x20GET\\x20\\x2fapi\\x2fassets\\x20..."
+        );
+        assert_eq!(out.len(), UNVERIFIED_KID_RENDER_MAX);
+        assert!(!out.contains(' ') && !out.contains(':') && !out.contains('/'));
+        // Every byte of every rendering is URL-safe, an escape, or the cut marker.
+        for probe in [
+            "a b",
+            "x\ty",
+            "p=q",
+            "é",
+            "",
+            "k",
+            "a=b:c.d/e",
+            "·→",
+            "a b·c→d:e=e",
+        ] {
+            let out = render_unverified_kid(probe);
+            let body = out.strip_suffix("...").unwrap_or(&out);
+            assert!(
+                body.chars().all(|c| matches!(
+                    c,
+                    'A'..='Z' | 'a'..='z' | '0'..='9' | '_' | '-' | '\\' | 'x' | 'u' | '{' | '}'
+                )),
+                "{probe:?} -> {out:?}"
+            );
+        }
+    }
+
+    #[test]
     fn the_rendering_is_bounded_with_a_cut_marker() {
         // A 10 KiB kid: ONE bounded printable line.
         let out = render_unverified_kid(&"A".repeat(10 * 1024));
@@ -1364,7 +1420,7 @@ mod unverified_kid_render_tests {
         );
         let out = render_unverified_kid(&hostile);
         assert!(out.len() <= UNVERIFIED_KID_RENDER_MAX);
-        assert!(out.starts_with("forged\\x0aINFO fake au"), "{out}");
+        assert!(out.starts_with("forged\\x0aINFO\\x20fake\\x20au"), "{out}");
         assert!(out.ends_with("..."));
         assert!(
             out.chars().all(|c| (' '..='~').contains(&c)),
