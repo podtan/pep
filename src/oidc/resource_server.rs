@@ -231,6 +231,61 @@ fn fallback_outcome(err: &PepError) -> &'static str {
     }
 }
 
+/// The bound on the rendered form of an UNVERIFIED `kid` (0.5.30): the whole
+/// rendering — escapes and the cut marker included — never exceeds this many
+/// bytes.
+pub const UNVERIFIED_KID_RENDER_MAX: usize = 64;
+
+/// Appended when a rendering was cut at [`UNVERIFIED_KID_RENDER_MAX`].
+const UNVERIFIED_KID_CUT_MARKER: &str = "...";
+
+/// Render the `kid` of a JWT header for a log line or an error text (0.5.30).
+///
+/// Until the key it names has been FOUND in the IdP's JWKS, a `kid` is the
+/// caller's own string — any bytes may stand there. Rendered raw it lets an
+/// unauthenticated request forge records in every journal that carries pep's
+/// kid-miss lines, and reach a consumer's `reason=` field unbounded (the
+/// 2bd087dc class; the surface has existed since the 0.5.13 kid-miss lines).
+/// The rendering is bounded and single-line by construction: printable ASCII
+/// stands as itself (a real kid — hex — renders unchanged, so the kid-reading
+/// form is untouched); every other character is escaped (`\x09`, `\u{2028}`);
+/// a rendering that would pass [`UNVERIFIED_KID_RENDER_MAX`] is cut and ends
+/// in `...`. The output is always at most that many bytes, printable, one
+/// line. The 0.5.19 redaction discipline: a template is never an injection
+/// surface, and a caller-chosen value is never a log line.
+pub(crate) fn render_unverified_kid(kid: &str) -> String {
+    let budget = UNVERIFIED_KID_RENDER_MAX - UNVERIFIED_KID_CUT_MARKER.len();
+    let mut out = String::with_capacity(UNVERIFIED_KID_RENDER_MAX);
+    for ch in kid.chars() {
+        let cut = if (' '..='~').contains(&ch) {
+            if out.len() + 1 > budget {
+                true
+            } else {
+                out.push(ch);
+                false
+            }
+        } else {
+            let cp = ch as u32;
+            let escaped = if cp <= 0xff {
+                format!("\\x{cp:02x}")
+            } else {
+                format!("\\u{{{:x}}}", cp)
+            };
+            if out.len() + escaped.len() > budget {
+                true
+            } else {
+                out.push_str(&escaped);
+                false
+            }
+        };
+        if cut {
+            out.push_str(UNVERIFIED_KID_CUT_MARKER);
+            break;
+        }
+    }
+    out
+}
+
 /// Resource server client for JWT validation
 #[derive(Clone)]
 pub struct ResourceServerClient {
@@ -586,7 +641,7 @@ impl ResourceServerClient {
         if !keys.contains_key(&kid) {
             tracing::info!(
                 "kid {} not in cached JWKS for {} — forcing refresh",
-                kid,
+                render_unverified_kid(&kid),
                 discovery_doc.jwks_uri
             );
             let forced = match self.force_refresh_jwks(&discovery_doc.jwks_uri).await {
@@ -629,7 +684,7 @@ impl ResourceServerClient {
                 if pace_ok {
                     tracing::info!(
                         "kid {} still missing after guarded refresh (outcome {:?}) — paced bypass fetch",
-                        kid,
+                        render_unverified_kid(&kid),
                         forced
                     );
                     match self.get_jwks_inner(&discovery_doc.jwks_uri, true).await {
@@ -663,16 +718,17 @@ impl ResourceServerClient {
                         .unwrap_or((0, 0))
                 };
                 tracing::warn!(
-                    kid = %kid,
+                    kid = %render_unverified_kid(&kid),
                     jwks_keys = n_keys,
                     cache_age_secs = age_secs,
                     "pep: unknown kid AFTER guarded refresh + paced bypass — IdP rotation \
                      propagation lag or bogus kid; the token is likely VALID, do not re-mint"
                 );
                 return Err(PepError::JwtValidation(format!(
-                    "No key found for kid: {kid} (JWKS has {n_keys} keys, cache age {age_secs}s) \
+                    "No key found for kid: {} (JWKS has {n_keys} keys, cache age {age_secs}s) \
                      — IdP key-rotation propagation lag or bogus kid. The token is likely VALID: \
-                     do not re-mint, check IdP replica convergence."
+                     do not re-mint, check IdP replica convergence.",
+                    render_unverified_kid(&kid)
                 )));
             }
         };
@@ -1257,5 +1313,87 @@ fn merge_userinfo_into_claims(
 impl Default for ResourceServerClient {
     fn default() -> Self {
         Self::new()
+    }
+}
+#[cfg(test)]
+mod unverified_kid_render_tests {
+    //! The kid-render bound (0.5.30, issue 2bd087dc): the UNVERIFIED header
+    //! kid is caller-chosen; its rendering is bounded and single-line.
+    use super::*;
+
+    #[test]
+    fn a_real_kid_renders_unchanged() {
+        // The kid-reading form: the error still names the PRESENTED kid verbatim.
+        assert_eq!(render_unverified_kid("78c615b57c4b"), "78c615b57c4b");
+        assert_eq!(render_unverified_kid("0c53399183b8"), "0c53399183b8");
+        assert_eq!(render_unverified_kid(""), "");
+        let max = "k".repeat(UNVERIFIED_KID_RENDER_MAX - UNVERIFIED_KID_CUT_MARKER.len());
+        assert_eq!(
+            render_unverified_kid(&max),
+            max,
+            "exactly the budget: no cut"
+        );
+    }
+
+    #[test]
+    fn control_characters_and_non_ascii_are_escaped() {
+        assert_eq!(
+            render_unverified_kid("a\nb\tc\rd\u{1b}e\u{0}f\u{7f}"),
+            "a\\x0ab\\x09c\\x0dd\\x1be\\x00f\\x7f"
+        );
+        assert_eq!(
+            render_unverified_kid("\u{e9}\u{2028}\u{2029}"),
+            "\\xe9\\u{2028}\\u{2029}"
+        );
+    }
+
+    #[test]
+    fn the_rendering_is_bounded_with_a_cut_marker() {
+        // A 10 KiB kid: ONE bounded printable line.
+        let out = render_unverified_kid(&"A".repeat(10 * 1024));
+        assert_eq!(out.len(), UNVERIFIED_KID_RENDER_MAX);
+        assert_eq!(
+            out,
+            format!("{}...", "A".repeat(UNVERIFIED_KID_RENDER_MAX - 3))
+        );
+
+        // The forged-record specimen: LF + a fake log line + ESC + 10 KiB.
+        let hostile = format!(
+            "forged\nINFO fake authenticated-200 line\u{1b}[31m{}",
+            "Z".repeat(10 * 1024)
+        );
+        let out = render_unverified_kid(&hostile);
+        assert!(out.len() <= UNVERIFIED_KID_RENDER_MAX);
+        assert!(out.starts_with("forged\\x0aINFO fake au"), "{out}");
+        assert!(out.ends_with("..."));
+        assert!(
+            out.chars().all(|c| (' '..='~').contains(&c)),
+            "printable, one line: {out:?}"
+        );
+        assert!(
+            !out.contains('\n') && !out.contains('\u{2028}'),
+            "no line separator survives"
+        );
+
+        // One past the budget cuts at the budget.
+        let over = format!("{}k", "k".repeat(UNVERIFIED_KID_RENDER_MAX - 3));
+        assert_eq!(
+            render_unverified_kid(&over),
+            format!("{}...", "k".repeat(UNVERIFIED_KID_RENDER_MAX - 3))
+        );
+
+        // The cut lands BEFORE an escape that would not fit — never inside it.
+        let fill = "k".repeat(UNVERIFIED_KID_RENDER_MAX - 4);
+        assert_eq!(
+            render_unverified_kid(&format!("{fill}\n")),
+            format!("{fill}..."),
+            "a 4-byte escape past the budget is dropped whole"
+        );
+        // An escape that fits exactly is kept.
+        let fill = "k".repeat(UNVERIFIED_KID_RENDER_MAX - 7);
+        assert_eq!(
+            render_unverified_kid(&format!("{fill}\n")),
+            format!("{fill}\\x0a")
+        );
     }
 }

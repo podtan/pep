@@ -1,5 +1,63 @@
 # Changelog
 
+## 0.5.30 — 2026-12-23
+
+**Ruling: patch-class** (pin `pep = "0.5"` unchanged; a log/error rendering
+change inside the existing `oidc-resource-server` feature; the 0.5.19
+redaction precedent). The ruling chain: **Kavosh's finding #526 (PDT issue
+2bd087dc, Major/High, CWE-117 — the UNVERIFIED JWT-header `kid` rendered raw:
+an unauthenticated caller forges journal records through it) → rahnama's
+triage + DRAFT RULING s264 (the cure is two-sided: pdt's own line + pep's
+render; RECOMMENDED GO under the pin-freeze) → THE PUBLISH WORD: Farzan (CPO),
+ADD570 — message 96ed3820 at pep's seat, 2026-12-23 (form (τ): a dispatch
+naming a pep deliverable IS the word under the pin-freeze; the number NAMED:
+0.5.30). pep's side was verified at the pin first-hand (session #781): the
+raw render is pep's OLDER surface — every kid-miss since the 0.5.13 lines —
+exposed, not born, by the consumer's new rejection line.** The pin MOVES
+293700e → this tag; the next publish still needs a word. Semver note, plainly:
+NO API change — no signature, variant, mapping or wire-behaviour change; the
+validation outcome for an unknown kid is unchanged (fail closed); ONLY the
+rendered text of the kid-miss sites changes. Consumer pin bumps ride each
+consumer's NEXT regular train (no cascade). Gate tier: mock (ADD553 — pep's
+suite is ONE tier; declared in the tag body and the ship record).
+
+- **THE UNVERIFIED-KID RENDER BOUND** (feature `oidc-resource-server`). ONE
+  crate-private helper, `render_unverified_kid`: the rendered form of a
+  caller-chosen `kid` is at most 64 bytes, printable ASCII only, one line —
+  printable characters stand as themselves (a real kid — hex — renders
+  UNCHANGED, so the kid-reading form "the error names the PRESENTED token's
+  header kid" is untouched), every other character is escaped (`\x0a` for LF,
+  TAB, ESC, NUL, DEL; `\u{2028}` for the line separators), and a rendering
+  past the bound is cut and ends in `...`. The cut lands BEFORE an escape that
+  would not fit, never inside it. Applied at the FOUR sites that render the
+  unverified kid: the INFO at the storm-guarded forced refresh (0.5.13), the
+  INFO at the paced bypass (0.5.13), the WARN after both, and the returned
+  `JwtValidation` text — the text a consumer renders into its `reason=` field
+  verbatim. (The word's draft named three; the paced-bypass INFO is a fourth
+  of the same class, reached whenever the kid is still missing and the pace
+  allows — disclosed here, cured with the others. Sites that render a kid the
+  IdP SERVED, or a kid that MATCHED the fetched set, are not attacker-chosen
+  and are unchanged.) The kid-miss classifier (`fallback_outcome`, keyed on
+  the stable wrapper text "No key found for kid") is unchanged.
+- **Why it matters, plainly**: a JWT is unauthenticated input until its
+  signature verifies; its header `kid` is read BEFORE that. Rendered raw, a
+  bearer whose `kid` carries `\n` + a fake log line + 10 KiB makes every
+  kid-miss write attacker-chosen records into each consumer's journal (and,
+  through a consumer's `reason=` field, into its access records) — poisoning
+  the attribution those lines exist to provide. The wire itself was never
+  open: an unknown kid is rejected fail-closed before; it is now.
+- **Proof** (tests/kid_render_bound.rs ×2 + `unverified_kid_render_tests` ×3
+  in the lib): a hostile kid (LF + a fake authenticated-200 line + ESC + 10
+  KiB) → the returned text carries ONE bounded printable segment (≤ 64 bytes,
+  cut-marked, the bulk dropped; no control character or line separator
+  anywhere in the message; the "JWKS has N keys" count still named); an
+  unknown-but-well-formed kid is named verbatim; the known kid still validates
+  (the lookup untouched). The unit matrix: a real kid unchanged · control
+  characters and non-ASCII escaped (`\x00`–`\x7f`, `\xe9`, U+2028/2029) ·
+  10 KiB → exactly 64 bytes ending `...` · the cut lands before an escape
+  that would not fit (never inside one) · an escape that fits exactly is kept.
+  Baseline 280 → **285 passed / 0 failed / 15 ignored**.
+
 ## 0.5.29 — 2026-12-20
 
 **Ruling: patch-class** (pin `pep = "0.5"` unchanged; additive behind the
