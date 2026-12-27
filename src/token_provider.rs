@@ -8,12 +8,12 @@
 //! Enum dispatch via `TokenProviderEnum` for dynamic selection.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::RwLock;
 use tracing;
 
 use crate::error::{PepError, Result};
+use crate::oidc::session_slot::{granted_scope_of, parse_scope, SessionSlot};
 use crate::oidc_client::{OidcClient, TokenResponse};
 use crate::token_store::{TokenStore, StoredToken};
 
@@ -53,9 +53,9 @@ pub trait TokenProvider: Send + Sync {
 /// Expiry is wall-clock (`SystemTime`), not monotonic: the authoritative
 /// expiry is the JWT's `exp` claim, which lives in IdP wall-clock time.
 #[derive(Clone, Debug)]
-struct CachedToken {
-    token: String,
-    expires_at: SystemTime,
+pub(crate) struct CachedToken {
+    pub(crate) token: String,
+    pub(crate) expires_at: SystemTime,
     /// The OAuth2 refresh token returned alongside the access token
     /// (0.5.17, owner work order 2026-11-02 leg 1). The RFC 8693 exchange
     /// minted a NEW OAuth2 session on every renewal — dozens of sessions
@@ -66,7 +66,12 @@ struct CachedToken {
     /// a fresh exchange runs only as the fallback when the refresh token
     /// itself is rejected (400/401: revoked/expired). `None` (IdP did not
     /// issue one) keeps the pre-0.5.17 exchange-per-renewal behavior.
-    refresh_token: Option<String>,
+    pub(crate) refresh_token: Option<String>,
+    /// The scope the IdP GRANTED for this token (ADD597 (3)): the response's
+    /// `scope` when stated, else the JWT's `scope` claim; `None` when
+    /// neither is present. The session slot judges the superset contract
+    /// against it — a view is never served a token narrower than it asked.
+    pub(crate) granted_scope: Option<std::collections::BTreeSet<String>>,
 }
 
 impl CachedToken {
@@ -85,7 +90,7 @@ impl CachedToken {
     /// Falls back to the `expires_in` estimate (default 900s) for opaque
     /// tokens. This ports the session_manager 0.5.3 fix (d7b485d) to the
     /// service path.
-    fn from_response(token_response: &TokenResponse) -> Self {
+    pub(crate) fn from_response(token_response: &TokenResponse) -> Self {
         let buffer = Duration::from_secs(Self::BUFFER_SECS);
         let expires_at = match jwt_exp_epoch(&token_response.access_token) {
             Some(exp_epoch) => {
@@ -111,16 +116,20 @@ impl CachedToken {
             token: token_response.access_token.clone(),
             expires_at,
             refresh_token: token_response.refresh_token.clone(),
+            granted_scope: granted_scope_of(
+                &token_response.access_token,
+                token_response.scope.as_deref(),
+            ),
         }
     }
 
     /// Returns `true` if the token is still valid (with buffer).
-    fn is_valid(&self) -> bool {
+    pub(crate) fn is_valid(&self) -> bool {
         SystemTime::now() < self.expires_at
     }
 
     /// Seconds of usable life left (0 if past `expires_at`).
-    fn seconds_remaining(&self) -> u64 {
+    pub(crate) fn seconds_remaining(&self) -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|now| {
@@ -211,59 +220,43 @@ impl std::fmt::Debug for ServiceAccountConfig {
 /// Token provider that exchanges a long-lived service account token for
 /// short-lived OIDC access tokens via RFC 8693 token exchange.
 ///
-/// Caches the resulting access token in memory and proactively refreshes
-/// it at the buffered expiry minus the proactive horizon, with a
-/// per-instance jitter so a fleet of seats does not mint in phase (see
-/// [`Self::PROACTIVE_REFRESH_SECS`] and [`Self::REFRESH_JITTER_SECS`]).
+/// A VIEW on the process-wide SESSION SLOT for its (credential, audience)
+/// — CPO RULING ADD597, cure (a) THE ROOT ([`crate::oidc::session_slot`]).
+/// The cached token, the live refresh token, the single-flight mint gate,
+/// the ONE proactive refresher and the F3 circuit breaker live on the SLOT
+/// and are shared by every view in this process that mints with the same
+/// credential for the same audience — whatever [`OidcClient`] the view was
+/// built on, whatever consumer-side registry built the view. The view keeps
+/// its own client (every wire call it makes rides the view's pool and
+/// discovery cache) and its own requested scope; the slot mints at the
+/// UNION of its views' scopes and never serves a view a token narrower than
+/// that view asked for.
+///
+/// The field's shape this cures (W350/W351, nox): the dispatch provider
+/// (trustee-api, an audience slot on the engine's shared client) and the
+/// MCP loader's provider (abk, its own client) renewed ONE OAuth2 session's
+/// rotating refresh token against each other — one refresh-token REJECTION
+/// per refresh mint (340↔347↔295; 350↔354↔298). Before ADD597 every
+/// provider instance minted fresh `Arc`s for all of that state — every
+/// slot PER INSTANCE. Now: ONE refresher per (credential, audience) per
+/// process, ever.
 #[derive(Clone)]
 pub struct ServiceAccountTokenProvider {
     oidc_client: OidcClient,
     config: ServiceAccountConfig,
-    cache: Arc<RwLock<Option<CachedToken>>>,
-    /// Single-flight mint gate (S3 client contract 2a4e7402, approved
-    /// d8c835e9; storm acceptance case): concurrent slow-path callers queue
-    /// here; the cache is re-checked after acquiring the gate, so an N-way
-    /// 401 storm collapses into exactly ONE IdP exchange and a reactive
-    /// re-mint can no longer double-mint against the proactive refresher.
-    mint_gate: Arc<Mutex<()>>,
-    /// Refresher lifecycle slot (0.5.17, owner work order 2026-11-02 leg 2):
-    /// the [`tokio::task::AbortHandle`] of the ONE live proactive refresher
-    /// for this provider. [`Self::spawn_proactive_refresh`] aborts the
-    /// previous task before spawning a new one, so consumer loader rebuilds
-    /// that call it on every rebuild (the MCP loaders rebuild every 600s)
-    /// collapse to a single live task instead of accumulating immortal
-    /// refresher tasks (the 6121fc76 immortal-task leak that killed the
-    /// original proactive refresh proposal, order 036c893b). Clones share
-    /// the slot: one live refresher per provider identity, ever.
-    /// (`AbortHandle`, not the `JoinHandle`: the handle returned to the
-    /// caller stays the caller's; the slot holds only the abort authority.)
-    refresher: Arc<Mutex<Option<tokio::task::AbortHandle>>>,
-    /// Per-instance jitter offset in `[0, REFRESH_JITTER_SECS]` added to
-    /// the refresh horizon (fleet herd desync; see
-    /// [`Self::REFRESH_JITTER_SECS`]).
-    refresh_jitter_secs: u64,
-    /// F3 circuit breaker (0.5.27, CPO ADD461): consecutive credential-
-    /// rejection failures on the mint paths (the IdP ANSWERED and rejected —
-    /// `PepError::is_credential_rejected`). Reset by ANY successful mint and
-    /// by non-credential failures (transport/5xx are IdP weather, not
-    /// credential evidence). Clones share the counter — the refresher and
-    /// the reactive path report into the same breaker.
-    auth_failures: Arc<AtomicU32>,
-    /// F3 circuit breaker: the credential is DEAD — the IdP rejected it
-    /// [`Self::DEAD_CREDENTIAL_THRESHOLD`] consecutive times. The proactive
-    /// refresher STOPS (the loop breaks; re-spawns no-op on this flag) and
-    /// `get_token()` fails loud with [`PepError::CredentialDead`] WITHOUT
-    /// another IdP round-trip. Terminal for this provider instance: the
-    /// credential bytes live in the provider config, so remediation is a
-    /// re-mint + a new provider (restart / loader rebuild). Clones share
-    /// the flag.
-    dead: Arc<AtomicBool>,
+    /// THIS view's requested scope (the config's) — the superset contract
+    /// is evaluated against it at every serve.
+    requested_scope: std::collections::BTreeSet<String>,
+    /// The process-wide slot for (the config's credential tuple, audience).
+    slot: Arc<SessionSlot>,
 }
 
 impl std::fmt::Debug for ServiceAccountTokenProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ServiceAccountTokenProvider")
             .field("audience", &self.config.audience)
+            .field("requested_scope", &self.config.scope)
+            .field("slot_scope", &self.slot.requested_scope_string())
             .finish()
     }
 }
@@ -271,7 +264,7 @@ impl std::fmt::Debug for ServiceAccountTokenProvider {
 impl ServiceAccountTokenProvider {
     /// Proactive-refresh horizon: when a cached token's remaining life drops
     /// to this many seconds, it is no longer served from cache — the next
-    /// `get_token()` exchanges, and a spawned proactive refresher exchanges
+    /// `get_token()` exchanges, and the slot's proactive refresher exchanges
     /// without waiting for a caller (order payam ece49472, clause 1; same
     /// pattern class as thq v0.9.2).
     ///
@@ -284,15 +277,16 @@ impl ServiceAccountTokenProvider {
     pub const PROACTIVE_REFRESH_SECS: u64 = 90;
 
     /// Fleet jitter applied ON TOP of [`Self::PROACTIVE_REFRESH_SECS`]:
-    /// each provider instance draws a FIXED offset in
-    /// `[0, REFRESH_JITTER_SECS]` at construction (from process-start
-    /// nanos — no `rand` dependency) and its refresh horizon becomes
-    /// `PROACTIVE_REFRESH_SECS + offset`. This desynchronizes mint phases
-    /// across a fleet of seats (herd avoidance: N seats must not hit the
-    /// IdP in the same second) while never weakening the correctness
-    /// floor — the offset can only move the horizon EARLIER, so the
-    /// real-life mint margin only grows (nghr fb82b866 spec c35042bb,
-    /// leg L1: "jitter ±15s fleet-wide to avoid herd").
+    /// each session SLOT draws a FIXED offset in `[0, REFRESH_JITTER_SECS]`
+    /// at creation (from process-start nanos — no `rand` dependency) and its
+    /// refresh horizon becomes `PROACTIVE_REFRESH_SECS + offset`. This
+    /// desynchronizes mint phases across a fleet of seats (herd avoidance:
+    /// N seats must not hit the IdP in the same second) while never
+    /// weakening the correctness floor — the offset can only move the
+    /// horizon EARLIER, so the real-life mint margin only grows (nghr
+    /// fb82b866 spec c35042bb, leg L1: "jitter ±15s fleet-wide to avoid
+    /// herd"). ONE jitter per slot (ADD597): the views of one slot share
+    /// the phase they always should have shared.
     pub const REFRESH_JITTER_SECS: u64 = 15;
 
     /// F3 circuit breaker trip point (CPO ADD461, 2026-12-05): after this
@@ -306,524 +300,141 @@ impl ServiceAccountTokenProvider {
     /// (fb82b866) shows refresh-grant rejections that a fresh exchange
     /// survives — the breaker counts only ROUNDS that ended in a rejection
     /// of the credential itself, and any successful mint resets the count.
+    /// The mark lives on the SLOT (ADD597 (4)): visible on every view of the
+    /// (credential, audience), never lifted to the credential.
     pub const DEAD_CREDENTIAL_THRESHOLD: u32 = 3;
 
-    /// Create a new service account token provider.
+    /// Create a new service account token provider — a view on the
+    /// process-wide slot for its (credential, audience), on its own
+    /// [`OidcClient`].
     pub fn new(config: ServiceAccountConfig) -> Self {
-        Self {
-            oidc_client: OidcClient::new(),
-            config,
-            cache: Arc::new(RwLock::new(None)),
-            mint_gate: Arc::new(Mutex::new(())),
-            refresher: Arc::new(Mutex::new(None)),
-            refresh_jitter_secs: Self::draw_jitter(),
-            auth_failures: Arc::new(AtomicU32::new(0)),
-            dead: Arc::new(AtomicBool::new(false)),
-        }
+        Self::with_client(OidcClient::new(), config)
     }
 
     /// Create with a shared `OidcClient` (reuses HTTP connection pool and
-    /// discovery cache).
+    /// discovery cache) — the view mints on THIS client; the session state
+    /// is the slot's regardless of which client the view carries.
     pub fn with_client(oidc_client: OidcClient, config: ServiceAccountConfig) -> Self {
+        let slot = SessionSlot::acquire(
+            &config.issuer_url,
+            &config.client_id,
+            config.client_secret.as_deref(),
+            &config.service_token,
+            &config.audience,
+            oidc_client.clone(),
+        );
+        slot.attach_scope(config.scope.as_deref());
+        let requested_scope = parse_scope(config.scope.as_deref());
         Self {
             oidc_client,
             config,
-            cache: Arc::new(RwLock::new(None)),
-            mint_gate: Arc::new(Mutex::new(())),
-            refresher: Arc::new(Mutex::new(None)),
-            refresh_jitter_secs: Self::draw_jitter(),
-            auth_failures: Arc::new(AtomicU32::new(0)),
-            dead: Arc::new(AtomicBool::new(false)),
+            requested_scope,
+            slot,
         }
     }
 
-    /// Draw this instance's jitter offset: sub-second nanos at construction,
-    /// bucketed into `[0, REFRESH_JITTER_SECS]`. Per-instance, not secret;
-    /// process start times differ across the fleet, so phases diverge.
-    fn draw_jitter() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.subsec_nanos() as u64 % (Self::REFRESH_JITTER_SECS + 1))
-            .unwrap_or(0)
-    }
-
-    /// THIS instance's refresh horizon on the buffer-adjusted clock: the
-    /// fixed serve floor widened by the per-instance jitter. Used
-    /// consistently by the background refresher's wake-up, the
-    /// single-flight cache re-check, and the serve threshold — an early
-    /// (jittered) background wake must not be refused by the gate's
-    /// re-check, or the jitter would no-op.
-    fn refresh_horizon(&self) -> u64 {
-        Self::PROACTIVE_REFRESH_SECS + self.refresh_jitter_secs
-    }
-
-    /// F3 — reset the circuit breaker (a successful mint is the
-    /// counterexample: the credential is demonstrably alive).
-    fn clear_circuit_breaker(&self) {
-        self.auth_failures.store(0, Ordering::Relaxed);
-        self.dead.store(false, Ordering::Relaxed);
-    }
-
-    /// F3 observability: has the circuit breaker marked this credential
-    /// DEAD? True = the proactive refresher has stopped and `get_token()`
-    /// fails with [`PepError::CredentialDead`] until the provider is
-    /// rebuilt on a re-minted credential.
+    /// F3 observability: has the circuit breaker marked this (credential,
+    /// audience) DEAD? True = the slot's refresher has stopped and every
+    /// view's `get_token()` fails with [`PepError::CredentialDead`] until the
+    /// credential is re-minted (new bytes = a new slot).
     pub fn is_dead(&self) -> bool {
-        self.dead.load(Ordering::Relaxed)
+        self.slot.is_dead()
     }
 
-    /// F3 observability: the current consecutive credential-rejection count
-    /// (0 after any successful mint or non-credential failure).
+    /// F3 observability: the slot's current consecutive credential-rejection
+    /// count (0 after any successful mint or non-credential failure).
     pub fn auth_failure_count(&self) -> u32 {
-        self.auth_failures.load(Ordering::Relaxed)
+        self.slot.auth_failure_count()
     }
 
-    /// F3 — the circuit breaker's round accounting. Returns `true` when the
-    /// breaker TRIPPED on this failure (the caller must stop the loop).
-    ///
-    /// A credential rejection (`PepError::is_credential_rejected`: the IdP
-    /// ANSWERED a mint path and rejected the presented token — 400/401/403)
-    /// increments the consecutive-failure count; reaching
-    /// [`Self::DEAD_CREDENTIAL_THRESHOLD`] marks the credential DEAD and
-    /// trips. ANY other outcome resets the count: a successful mint (the
-    /// counterexample) and non-credential failures alike — transport errors
-    /// and 5xx are IdP weather (the revocation-window class, fb82b866:
-    /// wait it out), never credential evidence.
-    fn note_refresh_failure(&self, e: &PepError) -> bool {
-        if !e.is_credential_rejected() {
-            self.auth_failures.store(0, Ordering::Relaxed);
-            return false;
-        }
-        let n = self.auth_failures.fetch_add(1, Ordering::Relaxed) + 1;
-        if n < Self::DEAD_CREDENTIAL_THRESHOLD {
-            tracing::warn!(
-                audience = %self.config.audience,
-                failure = n,
-                threshold = Self::DEAD_CREDENTIAL_THRESHOLD,
-                error = %e,
-                "pep: IdP REJECTED the credential on a mint path ({n}/{}) — the proactive \
-                 refresher retries before the F3 circuit breaker trips",
-                Self::DEAD_CREDENTIAL_THRESHOLD
-            );
-            return false;
-        }
-        self.dead.store(true, Ordering::Relaxed);
-        // THE LOUD SURFACE (CPO ADD461 F3): error-level, named, with the
-        // remediation. This is the log half; the session-surface half is
-        // get_token()'s CredentialDead short-circuit.
-        tracing::error!(
-            audience = %self.config.audience,
-            failures = n,
-            error = %e,
-            "pep: CREDENTIAL DEAD — the IdP rejected it {n} consecutive times on the mint \
-             paths; the proactive refresher has STOPPED (F3 circuit breaker — never a 5-s \
-             loop forever; the 54-h / 75,630-rejection specimen). get_token() now fails \
-             loud with CredentialDead until the credential is re-minted and the provider \
-             rebuilt."
-        );
-        true
+    /// ADD597 observability: does this (credential, audience) slot have a
+    /// live proactive refresher? Exactly ONE ever does — a re-spawn from any
+    /// view is a no-op while it is live.
+    pub fn refresher_is_live(&self) -> bool {
+        self.slot.has_live_refresher()
     }
 
-    /// Per-mint journal (0.5.13 normative; failures included on the
-    /// reactive path): fingerprint (NEVER the token itself) + jti + real
-    /// remaining life, so 401 windows can be correlated across surfaces by
-    /// token identity. `grant` names the mint path (`token-exchange` vs
-    /// `refresh_token`) so session-churn audits can tell a NEW OAuth2
-    /// session from a RENEWAL of the existing one. A token born at/below
-    /// the serve threshold is the clock-skew signature (IdP/resource-server
-    /// clock ahead of this host).
-    fn journal_mint(&self, access_token: &str, expires_in: Option<u64>, grant: &str) {
-        let cached = CachedToken::from_response(&TokenResponse {
-            access_token: access_token.to_string(),
-            token_type: "Bearer".to_string(),
-            expires_in,
-            refresh_token: None,
-            id_token: None,
-            scope: None,
-        });
-        let secs = cached.seconds_remaining();
-        let fp = token_fingerprint(access_token);
-        let jti = jwt_jti(access_token).unwrap_or_else(|| "opaque".to_string());
-        if secs <= Self::PROACTIVE_REFRESH_SECS {
-            tracing::warn!(
-                audience = %self.config.audience,
-                jti = %jti,
-                fp = %fp,
-                grant = grant,
-                seconds_remaining = secs,
-                "pep: FRESH token born at/below the serve threshold — clock skew (IdP vs this \
-                 host) or a short-lived grant; expect upstream 401s until clocks converge"
-            );
-        }
-        tracing::info!(
-            audience = %self.config.audience,
-            jti = %jti,
-            fp = %fp,
-            grant = grant,
-            expires_in = ?expires_in,
-            seconds_remaining = secs,
-            "pep: token minted (per-mint journal fingerprint)"
-        );
+    /// ADD597 observability: the scope the slot mints at — the UNION of its
+    /// attached views' scopes (`None` when no view asked for a scope).
+    pub fn slot_scope(&self) -> Option<String> {
+        self.slot.requested_scope_string()
     }
 
-    /// Force a token exchange regardless of cache state.
+    /// Arm the SLOT's proactive refresher from this view.
     ///
-    /// This is the ONLY place a new OAuth2 session is created on the
-    /// renewal paths (0.5.17): a fresh RFC 8693 exchange runs on first
-    /// mint, after `invalidate()`, or as the fallback when the refresh
-    /// token itself is rejected. Its response's `refresh_token` (the IdP
-    /// "returns a refresh_token when allowed" path — Kanidm docs) is
-    /// captured into the cache so subsequent renewals never re-exchange.
-    async fn exchange(&self) -> Result<CachedToken> {
-        tracing::debug!(
-            "Exchanging service account token for audience '{}'",
-            self.config.audience
-        );
-
-        let response = self
-            .oidc_client
-            .exchange_token(
-                &self.config.issuer_url,
-                &self.config.client_id,
-                self.config.client_secret.as_deref(),
-                &self.config.service_token,
-                &self.config.audience,
-                self.config.scope.as_deref(),
-            )
-            .await?;
-
-        let cached = CachedToken::from_response(&response);
-        self.journal_mint(&response.access_token, response.expires_in, "token-exchange");
-
-        Ok(cached)
-    }
-
-    /// Renew the cached token and install it.
-    ///
-    /// Single-flight (S3 client contract 2a4e7402, CPO-approved; storm
-    /// acceptance case: an N-way concurrent 401 storm must produce exactly
-    /// ONE IdP exchange): every renewal takes the mint gate, and the cache
-    /// is re-checked after acquiring it — a caller that queued behind an
-    /// in-flight mint serves the freshly installed token instead of minting
-    /// again. This also collapses a reactive re-mint racing the proactive
-    /// refresher into a single renewal.
-    ///
-    /// 0.5.17 renewal order (owner work order 2026-11-02, leg 1): when the
-    /// cache carries a refresh token, the renewal is the `refresh_token`
-    /// grant — the SAME OAuth2 session renewed, no session churn. The fresh
-    /// RFC 8693 exchange runs as the fallback ONLY when the refresh token
-    /// itself is rejected (400/401 — revoked or expired, i.e. the session
-    /// is gone anyway). Transport/5xx refresh failures keep the old cache
-    /// and fail LOUD (never burn a session on a transient IdP outage).
-    async fn refresh_cache(&self) -> Result<()> {
-        let _mint = self.mint_gate.lock().await;
-        {
-            let cache = self.cache.read().await;
-            if let Some(cached) = cache.as_ref() {
-                if cached.seconds_remaining() > self.refresh_horizon() {
-                    tracing::debug!(
-                        audience = %self.config.audience,
-                        "pep: mint gate acquired after a concurrent refresh; serving the fresh cache"
-                    );
-                    return Ok(());
-                }
-            }
-        }
-
-        // Renewal path: prefer the refresh grant when the IdP issued one.
-        let stored_refresh = self
-            .cache
-            .read()
-            .await
-            .as_ref()
-            .and_then(|c| c.refresh_token.clone());
-        if let Some(rt) = stored_refresh {
-            match self
-                .oidc_client
-                .refresh_access_token(
-                    &self.config.issuer_url,
-                    &self.config.client_id,
-                    self.config.client_secret.as_deref(),
-                    &rt,
-                    self.config.scope.as_deref(),
-                )
-                .await
-            {
-                Ok(response) => {
-                    let cached = CachedToken::from_response(&response);
-                    // RFC 6749 §10.4 / client.rs contract: the provider MAY
-                    // rotate the refresh token — keep the rotated one, or
-                    // retain the presented token when none is returned.
-                    let mut cached = cached;
-                    if cached.refresh_token.is_none() {
-                        cached.refresh_token = Some(rt);
-                    }
-                    self.journal_mint(&response.access_token, response.expires_in, "refresh_token");
-                    tracing::debug!(
-                        audience = %self.config.audience,
-                        "pep: token renewed via refresh_token grant (same session, no churn)"
-                    );
-                    *self.cache.write().await = Some(cached);
-                    // F3: a successful mint is the counterexample that clears
-                    // the breaker — the credential is demonstrably alive.
-                    self.clear_circuit_breaker();
-                    return Ok(());
-                }
-                Err(PepError::TokenRefreshFailed { status, detail })
-                    if status == 400 || status == 401 =>
-                {
-                    // The refresh token itself is revoked/expired — the
-                    // OAuth2 session is gone. Fresh exchange (new session)
-                    // is the designed fallback; the churn this costs is one
-                    // session per actual revocation, not per renewal.
-                    tracing::warn!(
-                        audience = %self.config.audience,
-                        status = status,
-                        detail = %detail,
-                        "pep: refresh_token rejected (revoked/expired session) — falling back \
-                         to a fresh RFC 8693 exchange"
-                    );
-                    // fall through to the fresh exchange below
-                }
-                Err(e) => {
-                    // S3 review note 1: per-mint journaling is normative,
-                    // failures included. Transport/5xx refresh failures are
-                    // NOT a credential problem — keep the old cache (it may
-                    // still be alive) and surface the error loud.
-                    tracing::warn!(
-                        audience = %self.config.audience,
-                        error = %e,
-                        "pep: refresh_token grant failed (non-credential error); cache retained"
-                    );
-                    return Err(e);
-                }
-            }
-        }
-
-        match self.exchange().await {
-            Ok(cached) => {
-                *self.cache.write().await = Some(cached);
-                // F3: a successful mint is the counterexample that clears
-                // the breaker — the credential is demonstrably alive.
-                self.clear_circuit_breaker();
-                Ok(())
-            }
-            Err(e) => {
-                // S3 review note 1: per-mint journaling is normative,
-                // failures included. Reactive-path failures previously
-                // surfaced only to the caller — ops saw nothing.
-                tracing::warn!(
-                    audience = %self.config.audience,
-                    error = %e,
-                    "pep: token exchange failed (reactive mint)"
-                );
-                Err(e)
-            }
-        }
-    }
-
-    /// Spawn a background task that keeps the cache fresh proactively: it
-    /// renews at THIS instance's refresh horizon
-    /// (`PROACTIVE_REFRESH_SECS + per-instance jitter`, herd desync across
-    /// the fleet — fb82b866 spec c35042bb L1) WITHOUT waiting for a
-    /// caller, so long-idle processes (payam sends during quiet periods —
-    /// nghr 374803e5) never start an operation on a dying token.
-    ///
-    /// Renewal posture (0.5.17): the refresher renews via the
-    /// `refresh_token` grant when the IdP issued one (the SAME OAuth2
-    /// session renewed — no session churn, owner work order 2026-11-02
-    /// leg 1); a fresh RFC 8693 exchange runs only when no refresh token
-    /// exists or the refresh token itself is rejected.
-    ///
-    /// Failure posture: a renewal failure is logged (warn) and retried
-    /// after a 5s backoff — the cache keeps its previous token, and
-    /// `get_token()` still fails LOUD if the cache empties and the IdP stays
-    /// down (fail-closed; never a lying empty/success).
-    ///
-    /// F3 CIRCUIT BREAKER (0.5.27, CPO ADD461 — the 54-hour darkness root
-    /// cause): the 5-s retry is no longer forever. A round that ends in the
-    /// IdP REJECTING the credential (400/401/403 on the refresh grant or the
-    /// fallback exchange — `PepError::is_credential_rejected`) increments a
-    /// consecutive-failure counter; at [`Self::DEAD_CREDENTIAL_THRESHOLD`]
-    /// the credential is marked DEAD, the loop BREAKS (the task ends), and
-    /// `get_token()` fails loud with [`PepError::CredentialDead`] from then
-    /// on. Non-credential failures (transport, 5xx — the revocation-window
-    /// weather class) and any successful mint reset the counter: a healthy
-    /// credential can never be killed by an IdP outage. A loader rebuild
-    /// that re-spawns the refresher on a dead credential no-ops immediately
-    /// (the loop checks the dead flag first) — re-spawning cannot resurrect
-    /// the hammering.
-    ///
-    /// Lifecycle (0.5.17, HANDLE-BASED — owner work order leg 2): calling
-    /// this again on the same provider (or a clone of it — clones share the
-    /// slot) ABORTS the previous refresher before spawning the new one, so
-    /// consumer loader rebuilds that call it on every rebuild (the MCP
-    /// loaders rebuild every 600s) keep exactly ONE live refresher task per
-    /// provider, ever — the 6121fc76 immortal-task accumulation (6/hour/
-    /// user/server) is dead. The returned handle is informational: dropping
-    /// it no longer orphans the task (the provider slot owns the abort
-    /// authority). Use [`Self::stop_proactive_refresh`] for explicit
-    /// teardown. The task holds a clone of the provider (cheap: `Arc`
-    /// internals), so dropping the original is safe either way. Idempotent
-    /// per cache state — safe to call on every rebuild.
+    /// ONE live refresher per (credential, audience) per process (ADD597
+    /// (5)): the first caller's handle is the real task's; a re-spawn while
+    /// the slot's refresher is live is a NO-OP whose handle completes when
+    /// the live refresher ends (it does NOT abort it — the 0.5.17
+    /// abort-previous was the per-instance cure for per-rebuild
+    /// accumulation; the slot makes the collapse structural). The task holds
+    /// the slot, never a view: loader rebuilds that call this on every
+    /// rebuild (the MCP loaders rebuild every 600s) keep exactly ONE live
+    /// refresher per credential. On a DEAD slot the spawn is a no-op that
+    /// returns immediately (F3: re-spawning cannot resurrect the hammering).
     pub fn spawn_proactive_refresh(&self) -> tokio::task::JoinHandle<()> {
-        let this = self.clone();
-        let handle = tokio::spawn(async move {
-            loop {
-                // F3: a dead credential's refresher never runs again —
-                // covers the re-spawn-after-trip path (loader rebuilds call
-                // this every rebuild; the handle-based lifecycle aborts the
-                // old task, but the old task may have already exited on the
-                // breaker, and a fresh spawn must not restart the hammer).
-                if this.dead.load(Ordering::Relaxed) {
-                    tracing::debug!(
-                        audience = %this.config.audience,
-                        "pep: refresher spawn on a DEAD credential — no-op (F3 circuit breaker)"
-                    );
-                    return;
-                }
-                // Sleep until the T-90s horizon (or renew now if the
-                // cache is empty / already at horizon).
-                let wait = {
-                    let cache = this.cache.read().await;
-                    match cache.as_ref() {
-                        Some(t) => Duration::from_secs(
-                            t.seconds_remaining().saturating_sub(this.refresh_horizon()),
-                        ),
-                        None => Duration::ZERO,
-                    }
-                };
-                if !wait.is_zero() {
-                    tokio::time::sleep(wait).await;
-                }
-                if let Err(e) = this.refresh_cache().await {
-                    if this.note_refresh_failure(&e) {
-                        // Breaker tripped: the credential is marked dead,
-                        // the loud error is already logged — the loop STOPS.
-                        return;
-                    }
-                    tracing::warn!(
-                        audience = %this.config.audience,
-                        error = %e,
-                        "pep: proactive token refresh failed; retrying in 5s"
-                    );
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                }
-            }
-        });
-
-        // One live refresher per provider, ever: abort the previous task
-        // before registering the new handle. try_lock keeps this fn
-        // synchronous (the public contract is unchanged): no registration
-        // path holds the slot across an await, so contention is a benign
-        // two-clone race — the loser aborts its own just-spawned task and
-        // the winner's registration stands (still exactly one live task).
-        match self.refresher.try_lock() {
-            Ok(mut slot) => {
-                if let Some(old) = slot.take() {
-                    tracing::debug!(
-                        audience = %self.config.audience,
-                        "pep: loader rebuild — aborting the previous proactive refresher \
-                         (one live refresher per provider)"
-                    );
-                    old.abort();
-                }
-                *slot = Some(handle.abort_handle());
-            }
-            Err(_) => {
-                // Contended: another spawn/stop is mid-registration. Abort
-                // the loser so the invariant (exactly one live refresher)
-                // cannot be violated even under a clone race.
-                tracing::debug!(
-                    audience = %self.config.audience,
-                    "pep: concurrent spawn_proactive_refresh — aborting the losing task"
-                );
-                handle.abort();
-            }
-        }
-
-        handle
+        self.slot.arm_refresher()
     }
 
-    /// Explicit teardown: abort the live proactive refresher, if any.
-    ///
-    /// The counterpart to [`Self::spawn_proactive_refresh`]'s handle-based
-    /// lifecycle (0.5.17). Calling it when no refresher is live is a no-op.
-    /// Safe to race with `spawn_proactive_refresh`: whichever registration
-    /// wins the slot last owns the live task.
+    /// Explicit teardown: abort the SLOT's live proactive refresher, if any
+    /// — SLOT-wide (every view of this (credential, audience) loses its
+    /// proactive renewal; the field's only stop caller is abk's rotation
+    /// eviction, a different key, so no sibling is harmed). A no-op when
+    /// none is live.
     pub async fn stop_proactive_refresh(&self) {
-        let mut slot = self.refresher.lock().await;
-        if let Some(old) = slot.take() {
-            tracing::debug!(
-                audience = %self.config.audience,
-                "pep: proactive refresher stopped (explicit teardown)"
-            );
-            old.abort();
-        }
+        self.slot.stop_refresher();
     }
 }
 
 impl TokenProvider for ServiceAccountTokenProvider {
     async fn get_token(&self) -> Result<String> {
-        // F3 circuit breaker — the DEAD short-circuit (the "session surface"
-        // half of the loud-surfacing requirement): a credential the IdP has
-        // reported gone DEAD_CREDENTIAL_THRESHOLD consecutive times fails
-        // EVERY caller LOUD and NAMED, with ZERO further IdP round-trips.
-        // The 401-retry-once path composes correctly: the client's 401
-        // handler calls invalidate() (cache drop only — see below), the next
-        // get_token() lands here and fails fast instead of re-hammering the
-        // IdP per request.
-        if self.dead.load(Ordering::Relaxed) {
+        // F3 circuit breaker — the DEAD short-circuit, read from the SLOT:
+        // a credential the IdP has reported gone DEAD_CREDENTIAL_THRESHOLD
+        // consecutive times fails EVERY view LOUD and NAMED, with ZERO
+        // further IdP round-trips. The 401-retry-once path composes: the
+        // client's 401 handler calls invalidate() (the slot's cache drop),
+        // the next get_token() lands here and fails fast.
+        if self.slot.is_dead() {
             return Err(PepError::CredentialDead {
                 audience: self.config.audience.clone(),
-                failures: self.auth_failures.load(Ordering::Relaxed),
-                detail: "the IdP rejected the credential on every mint attempt; the proactive refresher stopped (F3 circuit breaker)".into(),
+                failures: self.slot.auth_failure_count(),
+                detail:
+                    "the IdP rejected the credential on every mint attempt; the session slot's \
+                         refresher stopped (F3 circuit breaker)"
+                        .into(),
             });
         }
-        // Fast path: serve the cached token ONLY if it outlives THIS
-        // instance's refresh horizon (fixed floor + per-instance jitter).
-        // A token this close to death can expire mid-request — the exact
-        // payam 374803e5 incident wire — so it is exchanged instead of
-        // served. The jitter only widens the margin (horizon moves
-        // earlier), never shrinks it.
-        {
-            let cache = self.cache.read().await;
-            if let Some(cached) = cache.as_ref() {
-                if cached.seconds_remaining() > self.refresh_horizon() {
-                    return Ok(cached.token.clone());
-                }
-            }
+        // Fast path: the slot's cached token IF it outlives the refresh
+        // horizon (fixed floor + the slot's jitter) AND carries THIS view's
+        // requested scope (the superset contract, per view). A token this
+        // close to death can expire mid-request — the payam 374803e5 wire.
+        if let Some(token) = self.slot.serveable(&self.requested_scope).await {
+            return Ok(token);
         }
 
-        // Slow path: exchange and write.
-        self.refresh_cache().await?;
-        let cache = self.cache.read().await;
-        Ok(cache
-            .as_ref()
-            .expect("cache was just written by refresh_cache")
-            .token
-            .clone())
+        // Slow path: renew the slot on THIS view's client and serve the
+        // fresh mint (the horizon is not re-applied to a token just minted).
+        self.slot.renew(&self.oidc_client).await?;
+        match self.slot.serve_fresh(&self.requested_scope).await {
+            Some(token) => Ok(token),
+            None => Err(PepError::BadRequest(format!(
+                "the session slot for audience '{}' renewed but holds no token that serves this \
+                 view's scope {:?} — the superset contract never serves a narrower token (ADD597 (3))",
+                self.config.audience, self.requested_scope
+            ))),
+        }
     }
 
-    /// Drop the cached token; the next `get_token()` performs a full
-    /// RFC 8693 exchange. Used by HTTP clients for the single
-    /// retry-on-401 pattern.
+    /// Drop the SLOT's cached token (and its refresh token); the next
+    /// `get_token()` on ANY view performs a fresh RFC 8693 exchange. Used
+    /// by HTTP clients for the single retry-on-401 pattern.
     ///
-    /// F3 contract: this does NOT clear the dead mark. A credential the
-    /// breaker has killed stays dead for this provider instance — the
-    /// retry-once path must get the fast named failure, not a fresh
-    /// round of IdP hammering per request. (The mark is terminal by
-    /// design — a successful mint racing the trip is the counterexample and
-    /// clears it; otherwise remediation is a re-mint + a new provider
-    /// instance.)
+    /// SLOT-wide by contract (ADD597 (4)): a 401 on the shared access token
+    /// is a 401 for every view. F3 contract carried: this does NOT clear the
+    /// dead mark — a slot the breaker has killed stays dead; the retry-once
+    /// path gets the fast named failure, not a fresh round of hammering.
     async fn invalidate(&self) {
-        let mut cache = self.cache.write().await;
-        if cache.take().is_some() {
-            tracing::debug!(
-                audience = %self.config.audience,
-                "ServiceAccountTokenProvider cache invalidated"
-            );
-        }
+        self.slot.invalidate_cache().await;
     }
 }
 
@@ -1132,6 +743,7 @@ impl TokenProvider for InteractiveTokenProvider {
                 token: stored.access_token.clone(),
                 expires_at: UNIX_EPOCH + Duration::from_secs(now_epoch() + remaining),
                 refresh_token: None,
+                granted_scope: None,
             };
             let token = cached.token.clone();
             {
@@ -1262,7 +874,7 @@ fn jwt_exp_epoch(access_token: &str) -> Option<u64> {
 }
 
 /// Decode the JWT payload (middle segment) into JSON, if the token is a JWT.
-fn jwt_payload(access_token: &str) -> Option<serde_json::Value> {
+pub(crate) fn jwt_payload(access_token: &str) -> Option<serde_json::Value> {
     // JWT structure: header.payload.signature — we only need the payload
     let parts: Vec<&str> = access_token.split('.').collect();
     if parts.len() < 2 {
@@ -1285,7 +897,7 @@ fn jwt_payload(access_token: &str) -> Option<serde_json::Value> {
 }
 
 /// Extract the `jti` claim from a JWT access token (mint journaling, 0.5.13).
-fn jwt_jti(access_token: &str) -> Option<String> {
+pub(crate) fn jwt_jti(access_token: &str) -> Option<String> {
     jwt_payload(access_token)?
         .get("jti")?
         .as_str()
@@ -1294,7 +906,7 @@ fn jwt_jti(access_token: &str) -> Option<String> {
 
 /// Short NON-SENSITIVE fingerprint of a token for journaling (0.5.13):
 /// first 12 hex chars of SHA-256. NEVER log the token itself.
-fn token_fingerprint(access_token: &str) -> String {
+pub(crate) fn token_fingerprint(access_token: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(access_token.as_bytes());
     digest
@@ -1542,6 +1154,7 @@ impl From<Option<String>> for TokenProviderEnum {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::oidc::session_slot::SlotEntry;
 
     #[test]
     fn debug_impls_redact_credentials() {
@@ -1849,7 +1462,7 @@ mod tests {
     #[tokio::test]
     async fn invalidate_clears_service_account_cache() {
         let provider = ServiceAccountTokenProvider::new(ServiceAccountConfig {
-            service_token: "svc".to_string(),
+            service_token: "svc-invalidate".to_string(),
             issuer_url: "https://idm.example".to_string(),
             client_id: "pdt-api".to_string(),
             client_secret: None,
@@ -1857,13 +1470,17 @@ mod tests {
             scope: None,
         });
         // Seed the private cache directly (same-module test).
-        *provider.cache.write().await = Some(CachedToken {
-            token: "stale".to_string(),
-            expires_at: SystemTime::now() + Duration::from_secs(600),
-            refresh_token: None,
+        *provider.slot.cache.write().await = Some(SlotEntry {
+            cached: CachedToken {
+                token: "stale".to_string(),
+                expires_at: SystemTime::now() + Duration::from_secs(600),
+                refresh_token: None,
+                granted_scope: None,
+            },
+            union_gen: provider.slot.current_generation(),
         });
         provider.invalidate().await;
-        assert!(provider.cache.read().await.is_none());
+        assert!(provider.slot.cache.read().await.is_none());
         // Invalidating an empty cache is a no-op, not an error.
         provider.invalidate().await;
     }
@@ -1871,41 +1488,46 @@ mod tests {
     #[tokio::test]
     async fn enum_invalidate_dispatches_to_inner_provider() {
         let provider = ServiceAccountTokenProvider::new(ServiceAccountConfig {
-            service_token: "svc".to_string(),
+            service_token: "svc-enum".to_string(),
             issuer_url: "https://idm.example".to_string(),
             client_id: "pdt-api".to_string(),
             client_secret: None,
             audience: "pdt-api".to_string(),
             scope: None,
         });
-        *provider.cache.write().await = Some(CachedToken {
-            token: "stale".to_string(),
-            expires_at: SystemTime::now() + Duration::from_secs(600),
-            refresh_token: None,
+        *provider.slot.cache.write().await = Some(SlotEntry {
+            cached: CachedToken {
+                token: "stale".to_string(),
+                expires_at: SystemTime::now() + Duration::from_secs(600),
+                refresh_token: None,
+                granted_scope: None,
+            },
+            union_gen: provider.slot.current_generation(),
         });
         let wrapped = TokenProviderEnum::ServiceAccount(provider);
         // Trait-level call must dispatch through the enum override —
         // the trait default (no-op) would silently keep the stale token.
         TokenProvider::invalidate(&wrapped).await;
-        let ServiceAccountTokenProvider { cache, .. } = match &wrapped {
+        let ServiceAccountTokenProvider { slot, .. } = match &wrapped {
             TokenProviderEnum::ServiceAccount(p) => p,
             _ => unreachable!(),
         };
-        assert!(cache.read().await.is_none());
+        assert!(slot.cache.read().await.is_none());
     }
 
     // -- fleet jitter horizon (nghr fb82b866 spec c35042bb L1; 0.5.15) -------
 
     fn svc_provider_with_jitter(jitter: u64) -> ServiceAccountTokenProvider {
-        let mut p = ServiceAccountTokenProvider::new(ServiceAccountConfig {
-            service_token: "svc".to_string(),
+        let p = ServiceAccountTokenProvider::new(ServiceAccountConfig {
+            // ONE slot per credential: each jitter gets its own.
+            service_token: format!("svc-jitter-{jitter}"),
             issuer_url: "https://idm.example".to_string(),
             client_id: "pdt-api".to_string(),
             client_secret: None,
             audience: "pdt-api".to_string(),
             scope: None,
         });
-        p.refresh_jitter_secs = jitter; // same-module: private field is settable
+        p.slot.set_refresh_jitter(jitter); // same-crate: the slot's setter
         p
     }
 
@@ -1913,7 +1535,7 @@ mod tests {
     fn drawn_jitter_offsets_stay_within_bounds() {
         for _ in 0..32 {
             let p = ServiceAccountTokenProvider::new(ServiceAccountConfig {
-                service_token: "svc".to_string(),
+                service_token: "svc-draw".to_string(),
                 issuer_url: "https://idm.example".to_string(),
                 client_id: "pdt-api".to_string(),
                 client_secret: None,
@@ -1921,9 +1543,9 @@ mod tests {
                 scope: None,
             });
             assert!(
-                p.refresh_jitter_secs <= ServiceAccountTokenProvider::REFRESH_JITTER_SECS,
+                p.slot.refresh_jitter() <= ServiceAccountTokenProvider::REFRESH_JITTER_SECS,
                 "jitter {} out of [0, {}]",
-                p.refresh_jitter_secs,
+                p.slot.refresh_jitter(),
                 ServiceAccountTokenProvider::REFRESH_JITTER_SECS
             );
         }
@@ -1932,11 +1554,11 @@ mod tests {
     #[test]
     fn refresh_horizon_is_fixed_floor_plus_jitter() {
         assert_eq!(
-            svc_provider_with_jitter(0).refresh_horizon(),
+            svc_provider_with_jitter(0).slot.refresh_horizon(),
             ServiceAccountTokenProvider::PROACTIVE_REFRESH_SECS
         );
         assert_eq!(
-            svc_provider_with_jitter(15).refresh_horizon(),
+            svc_provider_with_jitter(15).slot.refresh_horizon(),
             ServiceAccountTokenProvider::PROACTIVE_REFRESH_SECS
                 + ServiceAccountTokenProvider::REFRESH_JITTER_SECS
         );
@@ -1949,10 +1571,14 @@ mod tests {
         // the slow path runs and fails LOUD against the unreachable issuer
         // (fail-closed, never a lying serve).
         let p15 = svc_provider_with_jitter(15);
-        *p15.cache.write().await = Some(CachedToken {
-            token: "jittered".to_string(),
-            expires_at: UNIX_EPOCH + Duration::from_secs(now_epoch() + 100),
-            refresh_token: None,
+        *p15.slot.cache.write().await = Some(SlotEntry {
+            cached: CachedToken {
+                token: "jittered".to_string(),
+                expires_at: UNIX_EPOCH + Duration::from_secs(now_epoch() + 100),
+                refresh_token: None,
+                granted_scope: None,
+            },
+            union_gen: p15.slot.current_generation(),
         });
         assert!(
             p15.get_token().await.is_err(),
@@ -1961,10 +1587,14 @@ mod tests {
 
         // jitter 0 → horizon 90 → 100 is above the floor → served from cache.
         let p0 = svc_provider_with_jitter(0);
-        *p0.cache.write().await = Some(CachedToken {
-            token: "cached".to_string(),
-            expires_at: UNIX_EPOCH + Duration::from_secs(now_epoch() + 100),
-            refresh_token: None,
+        *p0.slot.cache.write().await = Some(SlotEntry {
+            cached: CachedToken {
+                token: "cached".to_string(),
+                expires_at: UNIX_EPOCH + Duration::from_secs(now_epoch() + 100),
+                refresh_token: None,
+                granted_scope: None,
+            },
+            union_gen: p0.slot.current_generation(),
         });
         assert_eq!(
             p0.get_token().await.unwrap(),

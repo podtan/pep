@@ -1,5 +1,160 @@
 # Changelog
 
+## 0.5.32 — unreleased (the patch-class next; the number and the date are the reviewer's to call at the publish)
+
+**Ruling: patch-class** (pin `pep = "0.5"` unchanged; every consumer pins
+`"0.5"` — trustee-core, trustee-api, fame — so a minor would NOT propagate
+by bump and the cure would not reach the fleet the ruling says it must; the
+0.5.21 + 0.5.27 precedents: a behavior change under a ratified direction is
+patch-class). The ruling chain: **the W350 field read on nox (340
+refresh-token rejections ↔ 347 exchange-mints ↔ 295 refresh-mints in 245
+min; W351 350 ↔ 354 ↔ 298 — the 1:1 signature of two providers renewing ONE
+OAuth2 session's rotating refresh token against each other) → Farzan (CPO),
+RULING ADD597 (a910c009, 2026-12-27): the race RULED (a) THE ROOT, the pins
+RED first, the build behind Bonyan's review → the RED pin on
+`add597-refresh-session-slot` 119657c (W351) → **Bonyan's REVIEW WORD
+(d3748c35, 2026-12-27 14:42Z): (A) APPROVED TO BUILD — the pin RED at main
+4c71201 first-hand (5 passed / 1 FAILED) — with FIVE BINDING AMENDMENTS,
+adopted whole below.** Built by Ravand (W352) on a detached worktree at
+origin/main 4c71201 (the #698 form; the branch ref untouched). Gate tier:
+mock (ADD553 — pep's suite is ONE tier; declared in the tag body and the
+ship record). Semver note, plainly: NO API change — no signature, variant
+or wire-shape change on the public surface (one additive `#[cfg(test)]`
+setter and three observability methods on `ServiceAccountTokenProvider`:
+`refresher_is_live()`, `slot_scope()`, and the existing `is_dead()` /
+`auth_failure_count()` now reading the slot); the BEHAVIOR DELTAS are the
+point of the patch and are named under **Behavior deltas**.
+
+- **THE SESSION SLOT REGISTRY — ONE LIVE OAUTH2 SESSION PER (CREDENTIAL,
+  AUDIENCE) PER PROCESS** (feature `token-provider`; new module
+  `oidc::session_slot`, reached through ANY `OidcClient`). ROOT CAUSE:
+  `ServiceAccountTokenProvider::new` / `with_client` minted FRESH `Arc`s for
+  cache · mint_gate · refresher · auth_failures · dead — every slot PER
+  INSTANCE — while the field builds TWO providers on ONE (credential,
+  audience) through TWO DIFFERENT `OidcClient` instances in ONE process (the
+  dispatch provider `AccountTokenProvider::with_client(auth.oidc_client…)`
+  in trustee-api; the MCP loader's `ServiceAccountTokenProvider::new(…)` in
+  abk), behind two separate consumer-side registries. The refresh token is
+  session state held as PROVIDER state: the first refresher's renewal rotates
+  it; the second's copy is one rotation behind → 400 `invalid_grant` → the
+  fallback exchange = a NEW session per renewal. FIX (the five amendments,
+  binding): **(1) the registry is PROCESS-WIDE** — a `static` in pep's oidc
+  layer (`oidc::session_slot::REGISTRY`), never an `OidcClient` field: a
+  registry held per client instance cures nothing in the field. The wire call
+  stays on the VIEW's client (the view's HTTP pool + discovery cache
+  untouched); only the session state is shared. **(2) the key =
+  sha256(issuer_url ‖ client_id ‖ client_secret ‖ service_token,
+  0x00-separated; a flag keeps `None` and `Some("")` apart — different
+  wires) + audience** — the credential identity is the WHOLE secret tuple,
+  not the subject token alone; scope is NOT in the key (the ruling's
+  letter). The digest is a map key ONLY — never rendered: no `Debug` field,
+  no log line; the slot's `Debug` prints the audience, the scope union and
+  the breaker's state. **(3) THE SCOPE CONTRACT** — the field's two providers
+  are DIFFERENT mint requests (`openid groups` at the dispatch slot,
+  `openid groups profile` at the MCP service-account credential); a shared
+  slot mints ONE token for both, so the slot's requested scope is the UNION
+  of its attached views' scopes (set semantics). A view is NEVER served a
+  token narrower than it asked for: a wider view attaching bumps the slot's
+  generation and forces ONE re-mint at the union — a fresh exchange, since
+  RFC 6749 §6 forbids widening through the refresh grant — before it is
+  served; a narrower view is served the superset. The grant is read back
+  from the response's `scope` or the JWT's `scope` claim (`CachedToken::
+  granted_scope`); an IdP that grants narrower than asked is re-asked a
+  bounded number of times (3) and then fails LOUD, named. **(4) THE F3
+  DEAD-MARK'S HOME IS THE SLOT** — the views of one slot share ONE breaker
+  (a sibling must not hammer a credential the other declared dead), but it
+  is never lifted to the credential: a 400|401|403 on ONE audience's mint
+  path is evidence about THAT (credential, audience) grant. A dead slot is
+  terminal for the process; `invalidate()` is the SLOT's cache drop (a 401
+  on the shared access token is a 401 for every view); it does NOT clear
+  the dead mark. **(5) ONE LIVE REFRESHER PER SLOT** — spawning on ANY view
+  arms the SLOT's refresher; a re-spawn while it is live is a NO-OP whose
+  handle completes when the live refresher ends (it does not abort it); a
+  stop on ANY view stops the SLOT's refresher (slot-wide — the field's only
+  stop caller is abk's rotation eviction, a DIFFERENT key, so no sibling is
+  harmed); the task holds the slot, never a view; one jitter per slot.
+  **(6) the AccountTokenProvider's audience slots become views on their own
+  (credential, audience) slots** — nothing else moves there.
+- **The W331 rider rides here** (its ratification: the next pep patch's
+  word = ADD597's): the 400|401 refresh-rejected arm's `warn!` → `info!`
+  (the former token_provider.rs:579 ONLY; :593/:615 stay WARN). The site is
+  inside the arm this cure rewrites, and the rider's PREMISE — a per-renewal
+  WARN — is cured at the root: under the slot this arm is the
+  actual-revocation path, not a per-renewal race. **The CPO may re-weigh the
+  level at the publish.**
+- **Why it matters, plainly**: before this patch every renewal on nox was a
+  race between two refreshers over one rotating secret — one rejection and
+  one fallback exchange per refresh mint, ≈2,000 throwaway sessions/day/
+  engine fleet-wide, and the WARN load that made the W331 rider. After it,
+  one process holds one session per (credential, audience) and one
+  refresher over it; the session count is flat across renewals; the
+  rejection class has no producer in pep.
+- **Behavior deltas, named for the reviewer and the CPO**: (i) under the
+  union, the dispatch provider's bearer carries `profile` alongside
+  `openid groups` — the SAME class of change the CPO set aside in ADD597
+  (b), arriving through (a) by the field's own scope split. The build is
+  unconditional (the union is the only correct shape for a shared slot); the
+  consequence is the CPO's weigh — (α) the union accepted, or (β) a
+  consumer-side alignment to ONE scope (trustee's word) — before the
+  publish; routed by the reviewer. (ii) a dead slot is terminal for the
+  PROCESS: a loader rebuild alone no longer revives a credential the breaker
+  killed (MORE faithful to F3's "re-spawning cannot resurrect the
+  hammering"); a re-mint is new bytes = a new key = a fresh slot. (iii)
+  `stop_proactive_refresh` is slot-wide. (iv) a re-spawn on a live slot
+  refresher no longer aborts the previous task — the returned handle is a
+  waiter that completes on the refresher's end (the loader-collapse pin is
+  re-pinned to this contract). (v) the union is MONOTONIC within the process
+  (views are rebuilt, never detached; a narrower view is served the
+  superset) — in the field the scopes per (credential, audience) are
+  constant, so the monotonic union equals the live one. (vi) slots are
+  immortal per process, bounded by the distinct (credential, audience)
+  pairs ever seen — rebuilds make VIEWS, not slots.
+- **Proof** (tests/token_renewal.rs ×7 + refresher_circuit_breaker.rs ×4 +
+  the lib's unit pins): THE REFRESHER-ROTATION RACE pin re-pinned to the
+  review's (C): the field's THREE doors on THREE `OidcClient`s (two
+  `ServiceAccountTokenProvider`s through `with_client` and `new`, plus an
+  `AccountTokenProvider` audience slot) with the field's TWO scopes, the
+  doors attaching IN ORDER so the widen follows a narrow mint; it asserts
+  the slot's first exchange + exactly ONE re-mint at the union, the
+  SUPERSET INVARIANT per view (each served token carries its requested
+  scope — read from the JWT), ZERO rejections and ZERO new sessions across
+  SIX alternating renewals through the three doors, ONE live refresher per
+  slot (a re-spawn from another door is a pending NO-OP; a stop from a
+  THIRD door ends the real task and completes the waiter). RED on the
+  unfixed tree (main 4c71201 + the pin): `4 refresh-token rejection(s)
+  across 4 renewals of ONE (credential, audience) by two providers — … ONE
+  REFRESHER PER (CREDENTIAL, AUDIENCE) EVER.` (the second assertion,
+  zero new sessions, unreached behind the first). THE DEAD-MARK pin
+  (`a_dead_slot_is_visible_on_every_sibling_view`): the IdP rejects the
+  credential on both mint paths; the slot's refresher trips at exactly
+  THRESHOLD hits; the SIBLING view — built on another client through
+  another constructor — sees the mark, fails loud with the named
+  `CredentialDead` from either view, makes ZERO further IdP round-trips
+  (a re-spawn from the sibling is a no-op), and the loop RETURNED at the
+  trip (not aborted). The mock IdP now keys its live sessions by
+  (credential, audience) — the ruling's model — and echoes the requested
+  scope into the JWT. Baseline first-hand on this host (`cargo test
+  --all-features --no-fail-fast`): main + the pin = **287 passed / 1 failed
+  (the pin, RED) / 15 ignored** → the cure = **289 passed / 0 failed / 15
+  ignored** ×4 — three runs on the pre-format tree, one on the exact
+  hand-off tree, all identical, FAILED-lines 0 (+2: the pin GREEN + the
+  dead-mark leg); `cargo check` ×7 shapes (no-default · token-provider ·
+  oidc-client · oidc-resource-server · oidc · the six-feature set ·
+  all-features+tests) all EXIT=0, the token-provider shape warning-free;
+  clippy's warning set identical to the 0.5.31 tree's modulo line moves
+  (ONE baseline warning retired: `set_lifetime` never used — the pin now
+  uses it); rustfmt clean on every new region (the tree's pre-existing
+  drift left untouched — minimal diff).
+- **Open, named**: the reviewer's (F) WATCH — is the live session PER
+  CREDENTIAL or PER (CREDENTIAL, AUDIENCE) at the IdP? Unverified in the
+  field (every AccountTokenProvider in the field runs ONE audience); the
+  IdP-side read is Amin's. If per credential, a multi-audience provider's N
+  slots would race one level up and widening the key is the CPO's call. A
+  pre-existing edge, not introduced here: a grant whose buffered life sits
+  below the refresh horizon (< 210 s) is served (as it always was — the
+  mint journal's clock-skew WARN) and makes the slot's refresher renew
+  without a horizon sleep; no field grant is that short.
+
 ## 0.5.31 — 2026-12-23
 
 **Ruling: patch-class** (pin `pep = "0.5"` unchanged; a character-set

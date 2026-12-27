@@ -7,6 +7,8 @@ pub mod types;
 pub mod client;
 pub mod resource_server;
 pub mod pkce_cookie;
+#[cfg(feature = "token-provider")]
+pub mod session_slot;
 
 pub use types::*;
 pub use client::*;

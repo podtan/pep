@@ -26,7 +26,8 @@ use std::time::{Duration, Instant};
 
 use base64::Engine;
 use pep::{
-    with_token_retry, Attempt, ServiceAccountConfig, ServiceAccountTokenProvider, TokenProvider,
+    with_token_retry, AccountConfig, AccountTokenProvider, Attempt, PepError, ServiceAccountConfig,
+    ServiceAccountTokenProvider, TokenProvider,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -38,15 +39,17 @@ fn b64(data: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(data)
 }
 
-/// JWT with `exp` = now + `lifetime_secs` and a distinct `jti` per call.
-fn mint_jwt(lifetime_secs: u64, jti: usize) -> String {
+/// JWT with `exp` = now + `lifetime_secs`, a distinct `jti` per call, and the
+/// requested `scope` as the IdP's grant (the mock echoes what was asked —
+/// ADD597 (3): the slot reads the grant back from the token).
+fn mint_jwt(lifetime_secs: u64, jti: usize, scope: &str) -> String {
     let exp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs()
         + lifetime_secs;
     let header = b64(br#"{"alg":"none","typ":"JWT"}"#);
-    let payload = b64(format!(r#"{{"exp":{exp},"jti":{jti}}}"#).as_bytes());
+    let payload = b64(format!(r#"{{"exp":{exp},"jti":{jti},"scope":"{scope}"}}"#).as_bytes());
     format!("{header}.{payload}.sig")
 }
 
@@ -88,7 +91,8 @@ impl MockIdp {
             exchanges: Arc::new(AtomicUsize::new(0)),
             refresh_attempts: Arc::new(AtomicUsize::new(0)),
             refreshes: Arc::new(AtomicUsize::new(0)),
-            live_refresh: Arc::new(std::sync::RwLock::new(None)),
+            live: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
+            reject_credentials: Arc::new(AtomicBool::new(false)),
             revoked: Arc::new(std::sync::RwLock::new(Vec::new())),
             fail_tokens: Arc::new(AtomicBool::new(false)),
             lifetime: Arc::new(AtomicU64::new(lifetime_secs)),
@@ -191,7 +195,11 @@ impl MockIdp {
     /// Revoke ALL refresh tokens (session revoked at the IdP): the next
     /// refresh-grant attempt gets 400 invalid_grant.
     fn revoke_refresh_tokens(&self) {
-        *self.state.live_refresh.write().unwrap() = None;
+        self.state.live.write().unwrap().clear();
+    }
+    /// The IdP rejects the credential on both mint paths (401 invalid_client).
+    fn reject_credentials(&self, yes: bool) {
+        self.state.reject_credentials.store(yes, Ordering::SeqCst);
     }
     /// Revoke an access token mid-TTL: its JWT exp still says valid, but
     /// the protected app path now answers 401 invalid_token (fb82b866).
@@ -205,7 +213,14 @@ struct MockShared {
     exchanges: Arc<AtomicUsize>,
     refresh_attempts: Arc<AtomicUsize>,
     refreshes: Arc<AtomicUsize>,
-    live_refresh: Arc<std::sync::RwLock<Option<String>>>,
+    /// The live refresh token per (subject credential, audience) — the
+    /// ruling's model: ONE live session per (credential, audience); a fresh
+    /// exchange for a key retires that key's prior refresh token (Kanidm's
+    /// single-active-grant shape).
+    live: Arc<std::sync::RwLock<std::collections::HashMap<(String, String), String>>>,
+    /// The IdP ANSWERS and rejects the credential on both mint paths (401
+    /// invalid_client — F3's class).
+    reject_credentials: Arc<AtomicBool>,
     revoked: Arc<std::sync::RwLock<Vec<String>>>,
     fail_tokens: Arc<AtomicBool>,
     lifetime: Arc<AtomicU64>,
@@ -214,6 +229,13 @@ struct MockShared {
 
 /// Extract a form field value from an `application/x-www-form-urlencoded`
 /// body. Test tokens are plain ASCII (`rt-3`), so no percent-decoding.
+/// A form field's value, form-decoded (space as `%20` or `+`).
+fn form_value(body: &str, key: &str) -> String {
+    form_field(body, key)
+        .map(|v| v.replace("%20", " ").replace('+', " "))
+        .unwrap_or_default()
+}
+
 fn form_field<'a>(body: &'a str, key: &str) -> Option<&'a str> {
     for pair in body.split('&') {
         let (k, v) = pair.split_once('=')?;
@@ -229,47 +251,71 @@ impl MockShared {
         if body.contains("grant_type=refresh_token") {
             // RFC 6749 §6 refresh grant — the SAME session renewed.
             self.refresh_attempts.fetch_add(1, Ordering::SeqCst);
+            if self.reject_credentials.load(Ordering::SeqCst) {
+                return http_status(
+                    "401 Unauthorized",
+                    r#"{"error":"invalid_client","error_description":"The credential was rejected"}"#,
+                );
+            }
             if self.fail_tokens.load(Ordering::SeqCst) {
                 return http_status("500 Internal Server Error", r#"{"error":"server_error"}"#);
             }
             let presented = form_field(body, "refresh_token").unwrap_or("");
-            let live = self.live_refresh.read().unwrap().clone();
-            let Some(expected) = live else {
+            let live = self.live.read().unwrap().clone();
+            // The presented refresh token must be THE live one of its (credential,
+            // audience) session — a token the IdP already rotated away is stale.
+            let Some((key, _expected)) = live.iter().find(|(_, t)| t.as_str() == presented) else {
                 return http_status(
                     "400 Bad Request",
                     r#"{"error":"invalid_grant","error_description":"Refresh token is invalid (session revoked or expired)"}"#,
                 );
             };
-            if presented != expected {
-                return http_status(
-                    "400 Bad Request",
-                    r#"{"error":"invalid_grant","error_description":"Refresh token is invalid (stale)"}"#,
-                );
-            }
             // Success: renew the session, ROTATE the refresh token (the
             // client.rs contract: "the provider may rotate the refresh
             // token — always check the refresh_token field").
             let n = self.refreshes.fetch_add(1, Ordering::SeqCst) + 1;
-            let jwt = mint_jwt(self.lifetime.load(Ordering::SeqCst), 10_000 + n);
+            let jwt = mint_jwt(
+                self.lifetime.load(Ordering::SeqCst),
+                10_000 + n,
+                &form_value(body, "scope"),
+            );
             let rotated = format!("rt-{n}");
-            *self.live_refresh.write().unwrap() = Some(rotated.clone());
+            self.live
+                .write()
+                .unwrap()
+                .insert(key.clone(), rotated.clone());
             http_ok(&format!(
                 r#"{{"access_token":"{jwt}","token_type":"Bearer","expires_in":900,"refresh_token":"{rotated}"}}"#
             ))
         } else {
             // RFC 8693 token exchange — a NEW OAuth2 session at the IdP.
             self.exchanges.fetch_add(1, Ordering::SeqCst);
+            if self.reject_credentials.load(Ordering::SeqCst) {
+                return http_status(
+                    "401 Unauthorized",
+                    r#"{"error":"invalid_client","error_description":"The credential was rejected"}"#,
+                );
+            }
             if self.fail_tokens.load(Ordering::SeqCst) {
                 return http_status("500 Internal Server Error", "idp-down");
             }
             let n = self.exchanges.load(Ordering::SeqCst);
-            let jwt = mint_jwt(self.lifetime.load(Ordering::SeqCst), n - 1);
+            let jwt = mint_jwt(
+                self.lifetime.load(Ordering::SeqCst),
+                n - 1,
+                &form_value(body, "scope"),
+            );
             // Kanidm docs: the exchange "returns a refresh_token when
             // allowed" — the designed renewal path, previously DISCARDED.
             if self.issue_refresh.load(Ordering::SeqCst) {
                 let issued = format!("rt-init-{n}");
-                // The issued refresh token is the session's LIVE token.
-                *self.live_refresh.write().unwrap() = Some(issued.clone());
+                // The issued refresh token is the session's LIVE token — keyed by
+                // (credential, audience); the exchange retires that key's prior one.
+                let key = (
+                    form_field(body, "subject_token").unwrap_or("").to_string(),
+                    form_field(body, "audience").unwrap_or("").to_string(),
+                );
+                self.live.write().unwrap().insert(key, issued.clone());
                 http_ok(&format!(
                     r#"{{"access_token":"{jwt}","token_type":"Bearer","expires_in":900,"refresh_token":"{issued}"}}"#
                 ))
@@ -438,13 +484,17 @@ async fn four_renewal_cycles_keep_the_session_count_at_one() {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 2: the refresher lifecycle — one live task per provider.
+// Acceptance 2: the refresher lifecycle — ONE live task per SLOT.
 // ---------------------------------------------------------------------------
 
 /// Loader rebuilds call spawn_proactive_refresh on every rebuild (every
-/// 600s). The PREVIOUS refresher must be aborted on each rebuild — the
-/// immortal-task accumulation (6/hour/user/server, 6121fc76) is dead —
-/// and the surviving refresher must still renew the cache.
+/// 600s). Under the session slot (ADD597 (5)) a re-spawn while the slot's
+/// refresher is live is a NO-OP whose handle completes when the live
+/// refresher ENDS — the 0.5.17 abort-previous was the per-instance cure for
+/// per-rebuild accumulation; the slot makes the collapse structural. The
+/// immortal-task accumulation (6/hour/user/server, 6121fc76) stays dead,
+/// the live refresher is never aborted by a rebuild, and the explicit
+/// teardown ends every handle.
 #[tokio::test]
 async fn loader_rebuilds_collapse_to_exactly_one_live_refresher() {
     let idp = MockIdp::spawn(900).await;
@@ -453,43 +503,65 @@ async fn loader_rebuilds_collapse_to_exactly_one_live_refresher() {
     // Rebuild #0: spawn. Cache empty → the refresher mints immediately,
     // then sleeps ~690s (900 - 120 buffer - 90 horizon-ish). No further
     // mints until the horizon.
-    let h1 = provider.spawn_proactive_refresh();
+    let mut h1 = std::pin::pin!(provider.spawn_proactive_refresh());
     tokio::time::sleep(Duration::from_millis(400)).await;
     let after_h1 = idp.exchange_count();
     assert!(after_h1 >= 1, "the first refresher must have minted");
+    assert!(provider.refresher_is_live(), "the slot's refresher is live");
 
-    // Rebuild #1: the previous refresher's handle must DIE.
-    let h2 = provider.spawn_proactive_refresh();
-    let h1_out = h1.await;
+    // Rebuild #1: a NO-OP — the returned handle is a waiter on the live
+    // refresher, still pending while the live refresher sleeps at the
+    // horizon. The live refresher (#0) is NOT aborted.
+    let mut h2 = std::pin::pin!(provider.spawn_proactive_refresh());
     assert!(
-        matches!(&h1_out, Err(e) if e.is_cancelled()),
-        "rebuild #1 must abort refresher #0, got {h1_out:?}"
+        tokio::time::timeout(Duration::from_millis(200), &mut h2).await.is_err(),
+        "rebuild #1 is a NO-OP: its handle waits on the live refresher (pending), it does not replace it"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut h1).await.is_err(),
+        "rebuild #1 must NOT abort refresher #0 — one live refresher, never a re-arm race"
     );
 
     // Rebuild #2: same again.
-    let h3 = provider.spawn_proactive_refresh();
-    let h2_out = h2.await;
-    assert!(
-        matches!(&h2_out, Err(e) if e.is_cancelled()),
-        "rebuild #2 must abort refresher #1, got {h2_out:?}"
-    );
+    let mut h3 = std::pin::pin!(provider.spawn_proactive_refresh());
+    assert!(tokio::time::timeout(Duration::from_millis(200), &mut h3).await.is_err());
 
-    // The survivor (h3) settles: no mint churn while it sleeps at the
-    // horizon, and its predecessor's possible in-flight mint (if any) has
-    // landed or died — two consecutive readings must agree.
+    // Exactly one live refresher: total IdP attempts stable across readings.
     tokio::time::sleep(Duration::from_millis(500)).await;
     let a = idp.exchange_count() + idp.refresh_attempt_count();
     tokio::time::sleep(Duration::from_millis(400)).await;
     let b = idp.exchange_count() + idp.refresh_attempt_count();
-    assert_eq!(a, b, "exactly one live refresher: total IdP attempts stable");
-
-    // Explicit teardown aborts the survivor.
-    provider.stop_proactive_refresh().await;
-    let h3_out = h3.await;
-    assert!(
-        matches!(&h3_out, Err(e) if e.is_cancelled()),
-        "stop_proactive_refresh must abort the live refresher, got {h3_out:?}"
+    assert_eq!(
+        a, b,
+        "exactly one live refresher: total IdP attempts stable"
     );
+
+    // Explicit teardown ends the live refresher (its real handle is
+    // cancelled) and completes the waiters.
+    provider.stop_proactive_refresh().await;
+    assert!(
+        matches!(&mut h1.await, Err(e) if e.is_cancelled()),
+        "stop_proactive_refresh must abort the live refresher"
+    );
+    assert!(
+        h2.await.is_ok(),
+        "the NO-OP waiter completes when the live refresher ends"
+    );
+    assert!(
+        h3.await.is_ok(),
+        "the NO-OP waiter completes when the live refresher ends"
+    );
+    assert!(
+        !provider.refresher_is_live(),
+        "no live refresher after the teardown"
+    );
+
+    // Re-arm after a stop: a NEW real refresher for the slot (one LIVE at a
+    // time — the lifecycle is "one live per slot", not "one ever").
+    let h4 = std::pin::pin!(provider.spawn_proactive_refresh());
+    assert!(provider.refresher_is_live(), "a stopped slot re-arms");
+    provider.stop_proactive_refresh().await;
+    assert!(matches!(&mut h4.await, Err(e) if e.is_cancelled()));
 }
 
 // ---------------------------------------------------------------------------
@@ -584,58 +656,244 @@ async fn idp_without_refresh_tokens_keeps_exchange_per_renewal() {
 }
 
 // ---------------------------------------------------------------------------
-// THE REFRESHER-ROTATION RACE (CPO RULING ADD597 — the W350 field read; the
-// W351 pin, written RED before the cure). TWO provider instances on ONE
-// (credential, audience): the dispatch provider (trustee-api xagent.rs,
-// keyed by user_key) and the MCP loader's provider (abk mcp.rs, keyed by
-// the config hash) — each with its own cache + its own proactive refresher;
-// pep's single-flight mint gate is PER-INSTANCE. The refresh token is
-// session state held as PROVIDER state: the first refresher's renewal
-// rotates it; the second's copy is one rotation behind → 400 invalid_grant
-// → the fallback exchange = a NEW session per renewal. The field (nox, 245
-// min): 340 rejections ↔ 347 exchange-mints ↔ 295 refresh-mints — no call
-// failed, but the designed posture ("one session per actual revocation, not
-// per renewal") was violated per renewal (≈2,000 exchanges/day/engine
-// fleet-wide + the WARN load). THE LAW (ADD597): ONE REFRESHER PER
-// (CREDENTIAL, AUDIENCE) EVER — a session's rotation is not a race two
-// providers run.
+// Acceptance 5 (W351 → W352, CPO RULING ADD597): THE REFRESHER-ROTATION
+// RACE — ONE live OAuth2 session per (credential, audience) per PROCESS.
 //
-// THE PIN: two providers, one credential, one audience, a rotating scripted
-// IdP; the renewals alternate between them (each refresher renews on its
-// own cadence). RED on the unfixed tree: every renewal by the provider that
-// did NOT rotate last is a rejection + a fallback exchange. GREEN after the
-// cure (the session slot shared per (credential-hash, audience) in the
-// OidcClient layer): zero rejections, zero new sessions across the renewals.
+// The field (nox, W350/W351): the dispatch provider (trustee-api, an
+// audience slot on the engine's shared OidcClient) and the MCP loader's
+// provider (abk, its own OidcClient::new()) renewed ONE session's rotating
+// refresh token against each other — one refresh-token REJECTION per
+// refresh mint (340↔347↔295; 350↔354↔298). Bonyan's review (d3748c35, (C)):
+// the pin sees the field's THREE doors (two ServiceAccountTokenProviders on
+// different clients + an AccountTokenProvider audience slot) and the
+// field's TWO scopes (`openid groups` vs `openid groups profile`), and
+// asserts the superset invariant. RED on the unfixed tree (4 rejections /
+// 4 renewals; one session per door). GREEN after the cure (the session
+// slot shared per (credential, audience) across every OidcClient in the
+// process): zero rejections, zero new sessions across the renewals, ONE
+// live refresher per slot, each view served its own requested scope.
 // ---------------------------------------------------------------------------
+
+fn scopes(s: &str) -> std::collections::BTreeSet<String> {
+    s.split_whitespace().map(str::to_string).collect()
+}
+
+/// The `scope` claim a minted test JWT states — the IdP's grant as the
+/// token itself reads (string-parsed: no dev-dependency for one claim).
+fn jwt_scope_claim(token: &str) -> String {
+    let payload_b64 = token.split('.').nth(1).expect("a JWT payload segment");
+    let payload = String::from_utf8(
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(payload_b64)
+            .expect("b64 payload"),
+    )
+    .expect("utf8 payload");
+    let open = payload
+        .find("\"scope\":\"")
+        .expect("the mock echoes the requested scope");
+    let rest = &payload[open + "\"scope\":\"".len()..];
+    rest[..rest.find('"').expect("the claim's close")].to_string()
+}
 
 #[tokio::test]
 async fn two_providers_one_credential_share_one_session_the_rotation_race() {
     let idp = MockIdp::spawn(200).await; // every mint lands below the horizon → every get_token after the first is a renewal
-    let dispatch = svc_provider(&idp); // the trustee-api xagent.rs provider
-    let loader = svc_provider(&idp); // the abk mcp.rs provider — SAME credential, SAME audience, its OWN instance
+    let cfg = |scope: &str| ServiceAccountConfig {
+        service_token: "svc-long-lived".to_string(),
+        issuer_url: idp.issuer.clone(),
+        client_id: "pdt-api".to_string(),
+        client_secret: None,
+        audience: "pdt-api".to_string(),
+        scope: Some(scope.to_string()),
+    };
 
-    // The first mints: whatever sessions the cure opens (one shared, or one
-    // each) are the baseline — the contract governs the RENEWALS.
-    dispatch.get_token().await.unwrap();
-    loader.get_token().await.unwrap();
+    // THE FIELD'S THREE DOORS on ONE (credential, audience) — Bonyan (C)(a):
+    // two ServiceAccountTokenProviders through the field's two constructors
+    // on DIFFERENT OidcClients (a per-client registry is invisible to a pin
+    // that builds both through `new()` on one client), plus the
+    // AccountTokenProvider's audience slot on a third client. The doors
+    // attach IN ORDER so the widen is exercised AFTER a narrow mint.
+    let dispatch = ServiceAccountTokenProvider::with_client(
+        pep::oidc_client::OidcClient::new(),
+        cfg("openid groups"), // trustee-api xagent.rs — the dispatch slot's scope
+    );
+    // Door 1 mints first — the slot's ONE session, at the narrow scope.
+    let t_dispatch = dispatch.get_token().await.unwrap();
+
+    // Door 2 attaches WIDER (abk mcp.rs — the MCP service-account
+    // credential's scope, (C)(b)): the slot's union grows; the wider view
+    // is NEVER served the narrow token — it forces ONE re-mint at the union
+    // (a fresh exchange: RFC 6749 §6 cannot widen through the refresh grant).
+    let loader = ServiceAccountTokenProvider::new(cfg("openid groups profile"));
+    let t_loader = loader.get_token().await.unwrap();
+
+    // Door 3 (the AccountTokenProvider's audience slot, the dispatch shape):
+    // attaches within the union — served from the slot, no new session.
+    let account = AccountTokenProvider::with_client(
+        pep::oidc_client::OidcClient::new(),
+        AccountConfig {
+            service_token: "svc-long-lived".to_string(),
+            issuer_url: idp.issuer.clone(),
+            client_id: "pdt-api".to_string(),
+            client_secret: None,
+            scope: Some("openid groups".to_string()),
+        },
+    );
+    let t_account = account.get_token("pdt-api").await.unwrap();
+    assert_eq!(
+        idp.exchange_count(),
+        2,
+        "ONE live session per (credential, audience): the slot's first exchange + ONE re-mint at the \
+         union when the wider view attached — the unfixed tree opened one per door (ADD597)"
+    );
+
+    // (C)(c) THE SUPERSET INVARIANT — each view's served token carries its
+    // own requested scope.
+    assert!(
+        scopes(&jwt_scope_claim(&t_dispatch)).is_superset(&scopes("openid groups")),
+        "the dispatch view is served a token carrying its requested scope, got {:?}",
+        jwt_scope_claim(&t_dispatch)
+    );
+    assert!(
+        scopes(&jwt_scope_claim(&t_loader)).is_superset(&scopes("openid groups profile")),
+        "the wider (loader) view is served a token carrying ITS requested scope — the slot re-minted at the union before serving it, got {:?}",
+        jwt_scope_claim(&t_loader)
+    );
+    assert!(
+        scopes(&jwt_scope_claim(&t_account)).is_superset(&scopes("openid groups")),
+        "the account door is served a token carrying its requested scope, got {:?}",
+        jwt_scope_claim(&t_account)
+    );
+
     let sessions_before = idp.exchange_count();
     let rejections_before = idp.refresh_attempt_count() - idp.refresh_success_count();
 
-    // Four renewal rounds, alternating — the field's shape: two refreshers,
-    // one session each believes it owns.
-    for round in 1..=4 {
-        let p = if round % 2 == 1 { &dispatch } else { &loader };
-        p.get_token().await.unwrap();
+    // Six renewal rounds, rotating through the THREE doors — the field's
+    // shape: several refreshers, one session each believes it owns.
+    for round in 1..=6 {
+        match round % 3 {
+            1 => {
+                dispatch.get_token().await.unwrap();
+            }
+            2 => {
+                loader.get_token().await.unwrap();
+            }
+            _ => {
+                account.get_token("pdt-api").await.unwrap();
+            }
+        }
     }
 
-    let rejections = (idp.refresh_attempt_count() - idp.refresh_success_count()) - rejections_before;
+    let rejections =
+        (idp.refresh_attempt_count() - idp.refresh_success_count()) - rejections_before;
     let new_sessions = idp.exchange_count() - sessions_before;
     assert_eq!(
         rejections, 0,
-        "THE REFRESHER-ROTATION RACE (CPO ADD597): {rejections} refresh-token rejection(s) across 4 renewals of ONE (credential, audience) by two providers — the IdP rotated the session's refresh token under the provider that did not renew last (the W350 field: 340 rejections / 245 min on nox). ONE REFRESHER PER (CREDENTIAL, AUDIENCE) EVER."
+        "THE REFRESHER-ROTATION RACE (CPO ADD597): {rejections} refresh-token rejection(s) across 6 renewals of ONE (credential, audience) by three provider doors on three OidcClients — the IdP rotated the session's refresh token under the door that did not renew last (the W350 field: 340 rejections / 245 min on nox). ONE REFRESHER PER (CREDENTIAL, AUDIENCE) EVER."
     );
     assert_eq!(
         new_sessions, 0,
-        "THE REFRESHER-ROTATION RACE (CPO ADD597): {new_sessions} NEW OAuth2 session(s) opened by fallback exchanges across 4 clean renewals — the churn is per renewal, not per actual revocation (pep's designed posture, 0.5.17)."
+        "THE REFRESHER-ROTATION RACE (CPO ADD597): {new_sessions} NEW OAuth2 session(s) opened by fallback exchanges across 6 clean renewals — the churn is per renewal, not per actual revocation (pep's designed posture, 0.5.17)."
     );
+
+    // ONE live refresher per SLOT (ADD597 (5)): armed from any door, a
+    // re-spawn from another door is a NO-OP, a stop from a THIRD door ends
+    // it (slot-wide). The token is re-minted long-lived first so the
+    // refresher sleeps at its horizon instead of spinning.
+    idp.set_lifetime(900);
+    dispatch.get_token().await.unwrap();
+    let real = std::pin::pin!(dispatch.spawn_proactive_refresh());
+    let mut noop = std::pin::pin!(loader.spawn_proactive_refresh());
+    assert!(
+        dispatch.refresher_is_live() && loader.refresher_is_live(),
+        "ONE live refresher per slot — visible from every door"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut noop).await.is_err(),
+        "a re-spawn from another door is a NO-OP: its handle waits on the live refresher"
+    );
+    account.stop_proactive_refresh("pdt-api").await;
+    assert!(
+        matches!(&mut real.await, Err(e) if e.is_cancelled()),
+        "a stop from ANY door ends the SLOT's refresher (slot-wide)"
+    );
+    assert!(noop.await.is_ok());
+    assert!(
+        !dispatch.refresher_is_live() && !loader.refresher_is_live(),
+        "no live refresher after the slot-wide stop"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Acceptance 6 (W352, Bonyan's (4)): THE F3 DEAD-MARK'S HOME IS THE SLOT.
+// ---------------------------------------------------------------------------
+
+/// A credential the IdP rejects DEAD_CREDENTIAL_THRESHOLD consecutive times
+/// is DEAD for EVERY view of the (credential, audience): the sibling view —
+/// built on another client through another constructor — sees the mark,
+/// fails loud by name, and makes ZERO further IdP round-trips; a re-spawn
+/// from the sibling is a no-op (re-spawning cannot resurrect the
+/// hammering). Never lifted to the credential: this is evidence about ONE
+/// (credential, audience) grant.
+#[tokio::test]
+async fn a_dead_slot_is_visible_on_every_sibling_view() {
+    let idp = MockIdp::spawn(900).await;
+    let cfg = ServiceAccountConfig {
+        service_token: "svc-long-lived".to_string(),
+        issuer_url: idp.issuer.clone(),
+        client_id: "pdt-api".to_string(),
+        client_secret: None,
+        audience: "pdt-api".to_string(),
+        scope: Some("openid groups".to_string()),
+    };
+    let a = ServiceAccountTokenProvider::new(cfg.clone());
+    let b = ServiceAccountTokenProvider::with_client(pep::oidc_client::OidcClient::new(), cfg);
+    idp.reject_credentials(true);
+
+    // The slot's refresher: empty cache → mint → 401 → 5s → 401 → 5s → 401
+    // → DEAD (F3: three, not one).
+    let trip = std::pin::pin!(a.spawn_proactive_refresh());
+    let deadline = Instant::now() + Duration::from_secs(45);
+    while !a.is_dead() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        a.is_dead(),
+        "the F3 breaker must trip after {} consecutive credential rejections",
+        ServiceAccountTokenProvider::DEAD_CREDENTIAL_THRESHOLD
+    );
+    assert!(
+        b.is_dead(),
+        "THE DEAD-MARK'S HOME IS THE SLOT (ADD597 (4)): visible on the sibling view built on another client"
+    );
+    assert_eq!(a.auth_failure_count(), b.auth_failure_count());
+    assert_eq!(
+        idp.exchange_count(),
+        ServiceAccountTokenProvider::DEAD_CREDENTIAL_THRESHOLD as usize,
+        "exactly THRESHOLD IdP hits — the loop stops at the trip"
+    );
+    let hits_at_trip = idp.exchange_count() + idp.refresh_attempt_count();
+
+    for view in [&a, &b] {
+        let err = view
+            .get_token()
+            .await
+            .expect_err("a dead slot fails every view loud");
+        assert!(
+            matches!(&err, PepError::CredentialDead { audience, .. } if audience == "pdt-api"),
+            "the named fast failure from either view, got {err:?}"
+        );
+    }
+    let _respawn_from_the_sibling = b.spawn_proactive_refresh();
+    tokio::time::sleep(Duration::from_millis(6_500)).await; // one retry interval + margin
+    assert_eq!(
+        idp.exchange_count() + idp.refresh_attempt_count(),
+        hits_at_trip,
+        "ZERO further IdP round-trips from either view after the trip"
+    );
+    assert!(
+        trip.await.is_ok(),
+        "the refresher loop RETURNED at the trip (not aborted)"
+    );
+    assert!(!b.refresher_is_live());
 }
