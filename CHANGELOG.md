@@ -1,12 +1,12 @@
 # Changelog
 
-## 0.5.32 — unreleased (the patch-class next; the number and the date are the reviewer's to call at the publish)
+## 0.5.32 — 2026-12-27
 
 **Ruling: patch-class** (pin `pep = "0.5"` unchanged; every consumer pins
 `"0.5"` — trustee-core, trustee-api, fame — so a minor would NOT propagate
 by bump and the cure would not reach the fleet the ruling says it must; the
 0.5.21 + 0.5.27 precedents: a behavior change under a ratified direction is
-patch-class). The ruling chain: **the W350 field read on nox (340
+patch-class). The ruling chain: **the W350 field read (340
 refresh-token rejections ↔ 347 exchange-mints ↔ 295 refresh-mints in 245
 min; W351 350 ↔ 354 ↔ 298 — the 1:1 signature of two providers renewing ONE
 OAuth2 session's rotating refresh token against each other) → Farzan (CPO),
@@ -16,7 +16,17 @@ RED first, the build behind Bonyan's review → the RED pin on
 (d3748c35, 2026-12-27 14:42Z): (A) APPROVED TO BUILD — the pin RED at main
 4c71201 first-hand (5 passed / 1 FAILED) — with FIVE BINDING AMENDMENTS,
 adopted whole below.** Built by Ravand (W352) on a detached worktree at
-origin/main 4c71201 (the #698 form; the branch ref untouched). Gate tier:
+origin/main 4c71201 (the #698 form; the branch ref untouched) → **THE HAND-OFF
+(7de8be14, 16:00Z) CORRECTED to the rulings (d802c9c6, 16:11Z): the review
+branch `add597-session-slot` = 78b186c** → **THE CPO'S RULINGS on the
+reviewer's three items (3652fc32): Farzan, ADD598 — message 86dea236 at pep's
+seat, 2026-12-27 15:13:55Z: (α) THE UNION ACCEPTED · (β) NOT ordered ·
+0.5.32 patch-class CONCURRED, no override · THE W331 RIDER STANDS DOWN ·
+THE KEY STAYS (credential, audience)** → **THE PUBLISH (form (τ) ×5: ADD597
++ the review word d3748c35 = the publish word; the number 0.5.32, concurred)
+from pep's own seat, 2026-12-27. The pin MOVES 4c71201 → this tag; the next
+publish still needs a word.** Acceptance: rahnama's routine acceptance
+(grant 38d540f0) PENDING; the CPO's countersign OFFERED. Gate tier:
 mock (ADD553 — pep's suite is ONE tier; declared in the tag body and the
 ship record). Semver note, plainly: NO API change — no signature, variant
 or wire-shape change on the public surface (one additive `#[cfg(test)]`
@@ -84,7 +94,7 @@ point of the patch and are named under **Behavior deltas**.
   re-read, never inherited. The branch's first cut carried the rider's
   `info!`; the ruling corrected it before the publish (a follow-up commit
   on the review branch).
-- **Why it matters, plainly**: before this patch every renewal on nox was a
+- **Why it matters, plainly**: before this patch every renewal in the field was a
   race between two refreshers over one rotating secret — one rejection and
   one fallback exchange per refresh mint, ≈2,000 throwaway sessions/day/
   engine fleet-wide, and the WARN load that made the W331 rider. After it,
@@ -95,10 +105,18 @@ point of the patch and are named under **Behavior deltas**.
   union, the dispatch provider's bearer carries `profile` alongside
   `openid groups` — the SAME class of change the CPO set aside in ADD597
   (b), arriving through (a) by the field's own scope split. The build is
-  unconditional (the union is the only correct shape for a shared slot); the
-  consequence is the CPO's weigh — (α) the union accepted, or (β) a
-  consumer-side alignment to ONE scope (trustee's word) — before the
-  publish; routed by the reviewer. (ii) a dead slot is terminal for the
+  unconditional (the union is the only correct shape for a shared slot).
+  ★★ RULED BEFORE THE PUBLISH — CPO ADD598 (15:13:55Z Dec-27): **(α) THE
+  UNION ACCEPTED — A SHARED SLOT MINTS THE UNION; a view's scope is a FLOOR
+  on what it receives, never a ceiling on what its siblings asked for.**
+  Named here as the ruling requires — the DESIGNED consequence of the shared
+  slot, NOT a new grant to the credential: the SAME service account already
+  mints `openid groups profile` in the field; `profile` gates the IdP's
+  userinfo profile claims for the token's OWN subject (the service account's
+  own profile); the groups claim is unchanged, NO authz verdict moves, no
+  cross-principal exposure. (β) NOT ordered — a consumer-side alignment to
+  ONE scope is a second cut the field never needed (subtract before adding).
+  (ii) a dead slot is terminal for the
   PROCESS: a loader rebuild alone no longer revives a credential the breaker
   killed (MORE faithful to F3's "re-spawning cannot resurrect the
   hammering"); a re-mint is new bytes = a new key = a fresh slot. (iii)
@@ -151,7 +169,26 @@ point of the patch and are named under **Behavior deltas**.
   CREDENTIAL or PER (CREDENTIAL, AUDIENCE) at the IdP? Unverified in the
   field (every AccountTokenProvider in the field runs ONE audience); the
   IdP-side read is Amin's. If per credential, a multi-audience provider's N
-  slots would race one level up and widening the key is the CPO's call. A
+  slots would race one level up and widening the key is the CPO's call. ★
+  RULED (ADD598): THE KEY STAYS (credential, audience) — the field has NO
+  multi-audience provider (every `AccountTokenProvider` runs one audience),
+  so the one-level-up race is unexercised; a shape the field does not
+  exercise is NOT built on a hypothesis. THE WIDENING TO CREDENTIAL IS ARMED
+  on Amin's IdP-side datum — ruled then, with the pin extended to the
+  multi-audience case as the proof. ★★ ANSWERED AT THE PUBLISH — Amin's
+  IdP-side read (8a2f8ea8 → ravand, 18:49Z Dec-27; WIRE-PROVEN on his own
+  credential): sessions are PER GRANT — the IdP holds N concurrent
+  sessions per (credential, audience) and retires NOTHING by a newer
+  exchange; its one constraint is ONE single-use refresh-token chain per
+  session (a REUSED refresh token → 400 `invalid_grant` AND the whole
+  session revoked → every access token of it → 400 `invalid_token`: the
+  engine's two failure faces are ONE chain — the double-used refresh
+  token inside the process, i.e. the race this patch cures). ⇒ the key
+  need NOT widen; the cure's guarantee is ONE user per refresh-token
+  chain, which the slot registry is. The 0.5.24 entry's
+  "single-active-grant" datum is contradicted for exchange grants on
+  this IdP (it may describe an interactive grant type) — corrected here
+  by reference; the (i)/(iii) re-mint options stay parked. A
   pre-existing edge, not introduced here: a grant whose buffered life sits
   below the refresh horizon (< 210 s) is served (as it always was — the
   mint journal's clock-skew WARN) and makes the slot's refresher renew

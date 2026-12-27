@@ -1,6 +1,6 @@
 //! THE SESSION SLOT REGISTRY — CPO RULING ADD597, cure (a) THE ROOT
 //! (Bonyan's review word d3748c35, 2026-12-27; the W350/W351 field: one
-//! refresh-token REJECTION per refresh MINT on nox — 340↔347↔295, then
+//! refresh-token REJECTION per refresh MINT in the field — 340↔347↔295, then
 //! 350↔354↔298 — the 1:1 signature of two providers renewing ONE OAuth2
 //! session's rotating refresh token against each other).
 //!
@@ -37,7 +37,9 @@
 //!   forces a re-mint at the union before it is served (a fresh exchange —
 //!   RFC 6749 §6 forbids widening through the refresh grant); a narrower
 //!   view is served the superset. The consequence — the dispatch bearer
-//!   gains `profile` — is the CPO's weigh (α)/(β), routed by the reviewer.
+//!   gains `profile` — is RULED the DESIGNED consequence of a shared slot (CPO
+//!   ADD598, (α) THE UNION ACCEPTED): a view's scope is a FLOOR on what it
+//!   receives, never a ceiling on what its siblings asked for.
 //! - THE F3 DEAD-MARK'S HOME IS THE SLOT (finding (4)): the slot's views
 //!   share ONE breaker — a sibling must not hammer a credential the other
 //!   declared dead — but it is NEVER lifted to the credential: a 400|401|403

@@ -518,13 +518,17 @@ async fn loader_rebuilds_collapse_to_exactly_one_live_refresher() {
         "rebuild #1 is a NO-OP: its handle waits on the live refresher (pending), it does not replace it"
     );
     assert!(
-        tokio::time::timeout(Duration::from_millis(200), &mut h1).await.is_err(),
+        tokio::time::timeout(Duration::from_millis(200), &mut h1)
+            .await
+            .is_err(),
         "rebuild #1 must NOT abort refresher #0 — one live refresher, never a re-arm race"
     );
 
     // Rebuild #2: same again.
     let mut h3 = std::pin::pin!(provider.spawn_proactive_refresh());
-    assert!(tokio::time::timeout(Duration::from_millis(200), &mut h3).await.is_err());
+    assert!(tokio::time::timeout(Duration::from_millis(200), &mut h3)
+        .await
+        .is_err());
 
     // Exactly one live refresher: total IdP attempts stable across readings.
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -659,7 +663,7 @@ async fn idp_without_refresh_tokens_keeps_exchange_per_renewal() {
 // Acceptance 5 (W351 → W352, CPO RULING ADD597): THE REFRESHER-ROTATION
 // RACE — ONE live OAuth2 session per (credential, audience) per PROCESS.
 //
-// The field (nox, W350/W351): the dispatch provider (trustee-api, an
+// The field (W350/W351): the dispatch provider (trustee-api, an
 // audience slot on the engine's shared OidcClient) and the MCP loader's
 // provider (abk, its own OidcClient::new()) renewed ONE session's rotating
 // refresh token against each other — one refresh-token REJECTION per
@@ -789,7 +793,7 @@ async fn two_providers_one_credential_share_one_session_the_rotation_race() {
     let new_sessions = idp.exchange_count() - sessions_before;
     assert_eq!(
         rejections, 0,
-        "THE REFRESHER-ROTATION RACE (CPO ADD597): {rejections} refresh-token rejection(s) across 6 renewals of ONE (credential, audience) by three provider doors on three OidcClients — the IdP rotated the session's refresh token under the door that did not renew last (the W350 field: 340 rejections / 245 min on nox). ONE REFRESHER PER (CREDENTIAL, AUDIENCE) EVER."
+        "THE REFRESHER-ROTATION RACE (CPO ADD597): {rejections} refresh-token rejection(s) across 6 renewals of ONE (credential, audience) by three provider doors on three OidcClients — the IdP rotated the session's refresh token under the door that did not renew last (the W350 field read: 340 rejections / 245 min). ONE REFRESHER PER (CREDENTIAL, AUDIENCE) EVER."
     );
     assert_eq!(
         new_sessions, 0,
@@ -809,7 +813,9 @@ async fn two_providers_one_credential_share_one_session_the_rotation_race() {
         "ONE live refresher per slot — visible from every door"
     );
     assert!(
-        tokio::time::timeout(Duration::from_millis(200), &mut noop).await.is_err(),
+        tokio::time::timeout(Duration::from_millis(200), &mut noop)
+            .await
+            .is_err(),
         "a re-spawn from another door is a NO-OP: its handle waits on the live refresher"
     );
     account.stop_proactive_refresh("pdt-api").await;

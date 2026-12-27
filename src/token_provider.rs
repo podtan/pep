@@ -232,7 +232,7 @@ impl std::fmt::Debug for ServiceAccountConfig {
 /// UNION of its views' scopes and never serves a view a token narrower than
 /// that view asked for.
 ///
-/// The field's shape this cures (W350/W351, nox): the dispatch provider
+/// The field's shape this cures (W350/W351): the dispatch provider
 /// (trustee-api, an audience slot on the engine's shared client) and the
 /// MCP loader's provider (abk, its own client) renewed ONE OAuth2 session's
 /// rotating refresh token against each other — one refresh-token REJECTION

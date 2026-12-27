@@ -58,7 +58,7 @@ pep = { version = "0.5", features = ["oidc", "axum", "config", "rfc9728"] }
 behavioral hardening ship as patch releases (0.5.x) and pinned consumers adopt
 them with a plain `cargo update` — no code changes, no coordinated cutover.
 Additive API surface has been ruled patch-class when it does not break existing
-call sites (see CHANGELOG rulings for 0.5.8 through 0.5.31). `PepError` is
+call sites (see CHANGELOG rulings for 0.5.8 through 0.5.32). `PepError` is
 `#[non_exhaustive]`: never exhaustive-match on it. Breaking changes, if ever
 needed, bump the minor line (0.6) — never inside 0.5.x.
 
@@ -317,6 +317,39 @@ View-only; exact per-workspace match (a member of W sees W's children, never
 across); inert when the resource is untagged, the caller has no seat set, or
 the set is empty — fail closed. The action id is validated: a non-Cedar
 identifier is refused, never rendered. Edit/Delete stay your own arms.
+
+#### The session slot: one live OAuth2 session per (credential, audience) (0.5.32, feature `token-provider`)
+
+Every `ServiceAccountTokenProvider` is now a VIEW on a process-wide slot keyed
+by its whole credential tuple (issuer, client id, client secret, service
+token — hashed, never rendered) plus the audience. Two providers built for the
+SAME service account and audience — on two different `OidcClient`s, in two
+layers of one process — share ONE cached session, ONE refresh token and ONE
+proactive refresher; before 0.5.32 each provider renewed the same rotating
+refresh token against the other (CPO RULING ADD597). The call sites are
+unchanged: `new`/`with_client`, `get_token`, `invalidate`,
+`spawn_proactive_refresh`, `stop_proactive_refresh` keep their signatures.
+
+```rust
+// Two doors on ONE (credential, audience) — ONE session, ONE refresher.
+let dispatch = ServiceAccountTokenProvider::with_client(auth.oidc_client.clone(), cfg_dispatch);
+let loader = ServiceAccountTokenProvider::new(cfg_loader); // its own OidcClient
+dispatch.spawn_proactive_refresh();
+loader.spawn_proactive_refresh(); // a NO-OP while the slot's refresher is live
+assert_eq!(dispatch.slot_scope(), loader.slot_scope()); // the UNION of the views' scopes
+assert!(dispatch.refresher_is_live());
+```
+
+What to know: (1) THE SCOPE CONTRACT — a view is never served a token narrower
+than it asked for; when two views of one slot ask for different scopes the slot
+mints the UNION (a view's scope is a floor, never a ceiling — CPO ADD598); a
+wider view attaching forces ONE re-mint at the union; (2) the F3 breaker's dead
+mark lives on the SLOT — every view sees it, and a dead slot is terminal for
+the process (re-mint the credential: new bytes = a new slot); (3)
+`stop_proactive_refresh()` stops the SLOT's refresher (every view); (4)
+`invalidate()` drops the SLOT's cache (every view — a 401 on the shared access
+token is a 401 for all). The new observability: `refresher_is_live()` and
+`slot_scope()`.
 
 ### Axum Integration
 
