@@ -610,10 +610,11 @@ impl SessionSlot {
                         // is the designed fallback; under the slot's ONE
                         // refresher this is the ACTUAL-revocation path, not
                         // the per-renewal rotation race it was (ADD597). The
-                        // W331 rider rides here: the level is info! — the
-                        // premise of a per-renewal WARN is cured at the root;
-                        // the CPO may re-weigh the level at the publish.
-                        tracing::info!(
+                        // level stays `warn!` (CPO ADD598 — the W331 rider
+                        // STANDS DOWN): after the cure a remaining WARN here
+                        // is a TRUE revocation signal — a log level is a claim
+                        // about an event's meaning, re-read, never inherited.
+                        tracing::warn!(
                             audience = %self.audience,
                             status = status,
                             detail = %detail,

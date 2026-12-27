@@ -75,13 +75,15 @@ point of the patch and are named under **Behavior deltas**.
   harmed); the task holds the slot, never a view; one jitter per slot.
   **(6) the AccountTokenProvider's audience slots become views on their own
   (credential, audience) slots** — nothing else moves there.
-- **The W331 rider rides here** (its ratification: the next pep patch's
-  word = ADD597's): the 400|401 refresh-rejected arm's `warn!` → `info!`
-  (the former token_provider.rs:579 ONLY; :593/:615 stay WARN). The site is
-  inside the arm this cure rewrites, and the rider's PREMISE — a per-renewal
-  WARN — is cured at the root: under the slot this arm is the
-  actual-revocation path, not a per-renewal race. **The CPO may re-weigh the
-  level at the publish.**
+- **The W331 rider STANDS DOWN (CPO ADD598, ruled 15:13:55Z)**: the
+  400|401 refresh-rejected arm's level STAYS `warn!` (the former
+  token_provider.rs:579). The rider's premise — a per-renewal WARN — is
+  cured at the root (under the slot this arm is the actual-revocation path,
+  not a per-renewal race), and that is exactly why the remaining WARN is a
+  TRUE revocation signal: a log level is a claim about an event's meaning —
+  re-read, never inherited. The branch's first cut carried the rider's
+  `info!`; the ruling corrected it before the publish (a follow-up commit
+  on the review branch).
 - **Why it matters, plainly**: before this patch every renewal on nox was a
   race between two refreshers over one rotating secret — one rejection and
   one fallback exchange per refresh mint, ≈2,000 throwaway sessions/day/
