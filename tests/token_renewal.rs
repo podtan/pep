@@ -582,3 +582,60 @@ async fn idp_without_refresh_tokens_keeps_exchange_per_renewal() {
         "no refresh grant is attempted when no refresh token exists"
     );
 }
+
+// ---------------------------------------------------------------------------
+// THE REFRESHER-ROTATION RACE (CPO RULING ADD597 — the W350 field read; the
+// W351 pin, written RED before the cure). TWO provider instances on ONE
+// (credential, audience): the dispatch provider (trustee-api xagent.rs,
+// keyed by user_key) and the MCP loader's provider (abk mcp.rs, keyed by
+// the config hash) — each with its own cache + its own proactive refresher;
+// pep's single-flight mint gate is PER-INSTANCE. The refresh token is
+// session state held as PROVIDER state: the first refresher's renewal
+// rotates it; the second's copy is one rotation behind → 400 invalid_grant
+// → the fallback exchange = a NEW session per renewal. The field (nox, 245
+// min): 340 rejections ↔ 347 exchange-mints ↔ 295 refresh-mints — no call
+// failed, but the designed posture ("one session per actual revocation, not
+// per renewal") was violated per renewal (≈2,000 exchanges/day/engine
+// fleet-wide + the WARN load). THE LAW (ADD597): ONE REFRESHER PER
+// (CREDENTIAL, AUDIENCE) EVER — a session's rotation is not a race two
+// providers run.
+//
+// THE PIN: two providers, one credential, one audience, a rotating scripted
+// IdP; the renewals alternate between them (each refresher renews on its
+// own cadence). RED on the unfixed tree: every renewal by the provider that
+// did NOT rotate last is a rejection + a fallback exchange. GREEN after the
+// cure (the session slot shared per (credential-hash, audience) in the
+// OidcClient layer): zero rejections, zero new sessions across the renewals.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn two_providers_one_credential_share_one_session_the_rotation_race() {
+    let idp = MockIdp::spawn(200).await; // every mint lands below the horizon → every get_token after the first is a renewal
+    let dispatch = svc_provider(&idp); // the trustee-api xagent.rs provider
+    let loader = svc_provider(&idp); // the abk mcp.rs provider — SAME credential, SAME audience, its OWN instance
+
+    // The first mints: whatever sessions the cure opens (one shared, or one
+    // each) are the baseline — the contract governs the RENEWALS.
+    dispatch.get_token().await.unwrap();
+    loader.get_token().await.unwrap();
+    let sessions_before = idp.exchange_count();
+    let rejections_before = idp.refresh_attempt_count() - idp.refresh_success_count();
+
+    // Four renewal rounds, alternating — the field's shape: two refreshers,
+    // one session each believes it owns.
+    for round in 1..=4 {
+        let p = if round % 2 == 1 { &dispatch } else { &loader };
+        p.get_token().await.unwrap();
+    }
+
+    let rejections = (idp.refresh_attempt_count() - idp.refresh_success_count()) - rejections_before;
+    let new_sessions = idp.exchange_count() - sessions_before;
+    assert_eq!(
+        rejections, 0,
+        "THE REFRESHER-ROTATION RACE (CPO ADD597): {rejections} refresh-token rejection(s) across 4 renewals of ONE (credential, audience) by two providers — the IdP rotated the session's refresh token under the provider that did not renew last (the W350 field: 340 rejections / 245 min on nox). ONE REFRESHER PER (CREDENTIAL, AUDIENCE) EVER."
+    );
+    assert_eq!(
+        new_sessions, 0,
+        "THE REFRESHER-ROTATION RACE (CPO ADD597): {new_sessions} NEW OAuth2 session(s) opened by fallback exchanges across 4 clean renewals — the churn is per renewal, not per actual revocation (pep's designed posture, 0.5.17)."
+    );
+}
